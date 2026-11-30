@@ -336,6 +336,19 @@ def _row_matches(row: str, stem: str, month: str, words: list[str]) -> bool:
     return any(word in text for word in words)
 
 
+def _cra_description(filename: str) -> str:
+    """The Descriptif stored on the Ersal request, for example CRA_10/2026."""
+    found = re.search(r"(\d{2})-(\d{4})", Path(filename).stem)
+    if not found:
+        return ""
+    return f"CRA_{found.group(1)}/{found.group(2)}"
+
+
+def _explicit_unsigned(row: str) -> bool:
+    text = _norm(row)
+    return any(part in text for part in ("en cours", "abandon", "rejet", "non signee"))
+
+
 def _signed_state(driver: webdriver.Chrome, filename: str) -> str:
     stem, month, words = _needles(filename)
     rows = [row for row in _grid_rows(driver) if _row_matches(row, stem, month, words)]
@@ -343,68 +356,167 @@ def _signed_state(driver: webdriver.Chrome, filename: str) -> str:
         return ""
     if any("demande signee" in _norm(row) for row in rows):
         return "signed"
-    return "unsigned"
-
-
-def _raise_if_found(state: str) -> bool:
-    if state == "signed":
-        return True
-    if state == "unsigned":
-        raise RuntimeError(NOT_SIGNED)
-    return False
+    if any(_explicit_unsigned(row) for row in rows):
+        return "unsigned"
+    return "found"
 
 
 def _find_signed_row(driver: webdriver.Chrome, filename: str) -> None:
-    query = Path(filename).stem
-    for label in ("Mes demandes", "Initiateur", "Recherche des demandes"):
-        try:
-            _press(driver, label, timeout=3)
-            time.sleep(1)
-            break
-        except RuntimeError:
-            continue
-    for _attempt in range(5):
-        if _raise_if_found(_signed_state(driver, filename)):
-            return
-        _scroll_list(driver)
-        try:
-            _click(driver, "Réinitialiser", exact=True, timeout=1.5)
-        except RuntimeError:
-            pass
-        time.sleep(1.2)
+    description = _cra_description(filename)
     _step("Searching the list")
-    _filter_list(driver, query)
-    for _attempt in range(6):
-        if _raise_if_found(_signed_state(driver, filename)):
+    _search_by_description(driver, description)
+    deadline = time.time() + 25
+    while time.time() < deadline:
+        state = _signed_state(driver, filename)
+        if state == "signed":
             return
-        if not _next_page(driver):
-            time.sleep(1.2)
-            continue
-        time.sleep(1.2)
+        if state == "unsigned":
+            raise RuntimeError(NOT_SIGNED)
+        if state == "found":
+            _open_named_document(driver, filename)
+            if _page_has(driver, "demande signee"):
+                return
+            if _explicit_unsigned(_visible_text(driver)):
+                raise RuntimeError(NOT_SIGNED)
+            raise RuntimeError("Ersal opened the request but did not show Demande signée.")
+        time.sleep(0.8)
     raise RuntimeError(f"This export has no request on Ersal. Chrome showed {_page_clue(driver)}")
 
 
-def _filter_list(driver: webdriver.Chrome, query: str) -> None:
+def _search_by_description(driver: webdriver.Chrome, description: str) -> None:
+    """Recherche des demandes, filtered by Descriptif de la demande."""
     try:
-        _press(driver, "Filtrer", timeout=2)
-        time.sleep(0.6)
+        _press(driver, "Recherche des demandes", timeout=8)
     except RuntimeError:
-        pass
-    field = _search_box(driver)
-    if field is None:
+        _press(driver, "Recherche", timeout=6)
+    time.sleep(1)
+    if not description:
         return
-    _write(driver, field, query, require=False)
+    _select_description_criterion(driver)
+    field = _search_value_box(driver)
+    if field is None:
+        raise RuntimeError(f"Could not type the Ersal search. Chrome showed {_page_clue(driver)}")
+    _write(driver, field, description, require=True)
     try:
         field.send_keys(Keys.ENTER)
     except WebDriverException:
         pass
-    for label in ("Rechercher", "OK", "Filtrer"):
+    _run_search(driver)
+    time.sleep(2)
+
+
+def _select_description_criterion(driver: webdriver.Chrome) -> None:
+    if _criterion_is(driver, "descriptif de la demande"):
+        return
+    try:
+        _choose(
+            driver,
+            "Recherche",
+            lambda options: pick_choice(options, "Descriptif de la demande"),
+            "Descriptif",
+        )
+        return
+    except RuntimeError:
+        pass
+    try:
+        _press(driver, "Date de création", timeout=4)
+    except RuntimeError:
+        _press(driver, "Recherche", timeout=4)
+    time.sleep(0.4)
+    _click(driver, "Descriptif de la demande", exact=True, timeout=5)
+
+
+def _criterion_is(driver: webdriver.Chrome, label: str) -> bool:
+    script = """
+    const wanted = arguments[0];
+    const norm = (value) => (value || "").normalize("NFD").replace(/[\\u0300-\\u036f]/g, "").replace(/\\s+/g, " ").trim().toLowerCase();
+    const target = norm(wanted);
+    for (const node of document.querySelectorAll("input")) {
+      const box = node.getBoundingClientRect();
+      if (box.width < 2 || box.height < 2) continue;
+      if (norm(node.value) === target) return true;
+    }
+    return false;
+    """
+    driver.switch_to.default_content()
+    try:
+        if driver.execute_script(script, label):
+            return True
+    except WebDriverException:
+        pass
+    frames = driver.find_elements(By.CSS_SELECTOR, "iframe, frame")
+    for frame in frames:
+        driver.switch_to.default_content()
         try:
-            _click(driver, label, exact=True, timeout=2)
-            break
-        except RuntimeError:
+            driver.switch_to.frame(frame)
+        except WebDriverException:
             continue
-    time.sleep(1.5)
+        try:
+            if driver.execute_script(script, label):
+                return True
+        except WebDriverException:
+            continue
+    driver.switch_to.default_content()
+    return False
+
+
+def _search_value_box(driver: webdriver.Chrome):
+    script = """
+    const norm = (value) => (value || "").normalize("NFD").replace(/[\\u0300-\\u036f]/g, "").replace(/\\s+/g, " ").trim().toLowerCase();
+    const skip = /descriptif|date de creation|numero|initiateur|entite|type du document|phase|identifiant|information complementaire|contient|egal|commence/;
+    const nodes = [...document.querySelectorAll("input")].filter((node) => {
+      const box = node.getBoundingClientRect();
+      if (box.width < 2 || box.height < 2) return false;
+      const type = (node.type || "text").toLowerCase();
+      return !["password", "hidden", "file", "checkbox", "radio"].includes(type);
+    });
+    const criterion = nodes.findIndex((node) => norm(node.value).includes("descriptif"));
+    const rest = criterion >= 0 ? nodes.slice(criterion + 1) : nodes;
+    return rest.find((node) => !skip.test(norm(node.value))) || null;
+    """
+    driver.switch_to.default_content()
+    return _search_box_here(driver, script, 0)
+
+
+def _run_search(driver: webdriver.Chrome) -> None:
+    script = """
+    const norm = (value) => (value || "").normalize("NFD").replace(/[\\u0300-\\u036f]/g, "").replace(/\\s+/g, " ").trim().toLowerCase();
+    const nodes = [...document.querySelectorAll("button, .dijitButton, [role='button'], span, a")];
+    return nodes.find((node) => {
+      const box = node.getBoundingClientRect();
+      if (box.width < 2 || box.height < 2) return false;
+      const hint = norm((node.getAttribute("title") || "") + " " + (node.getAttribute("aria-label") || "") + " " + (node.className || ""));
+      return hint.includes("recherch") || hint.includes("search");
+    }) || null;
+    """
+    driver.switch_to.default_content()
+    node = _search_box_here(driver, script, 0)
+    if node is not None:
+        try:
+            node.click()
+            return
+        except WebDriverException:
+            driver.execute_script("arguments[0].click()", node)
+            return
+    try:
+        _click(driver, "Rechercher", exact=True, timeout=3)
+    except RuntimeError:
+        pass
+
+
+def _open_named_document(driver: webdriver.Chrome, filename: str) -> None:
+    node = _find_in_frames(driver, _PDF_JS, filename)
+    if node is None:
+        raise RuntimeError("Could not open the CRA on the Ersal search results")
+    try:
+        node.click()
+    except WebDriverException:
+        driver.execute_script("arguments[0].click()", node)
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        if _page_has(driver, "demande signee") or _page_has(driver, "version principale") or _page_has(driver, "documents complementaires"):
+            return
+        time.sleep(0.4)
 
 
 def _scroll_list(driver: webdriver.Chrome) -> None:
