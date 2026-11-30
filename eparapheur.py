@@ -697,7 +697,7 @@ for (const row of document.querySelectorAll(".gridxRow, .dojoxGridRow, [rowid], 
   if (box.width < 2 || box.height < 2) continue;
   const titles = [...row.querySelectorAll("[title]")].map((node) => node.getAttribute("title") || "").join(" ");
   const text = fold((row.innerText || "") + " " + titles);
-  if (!matches(text) || text.includes("demande signee") || text.includes("hebdo")) continue;
+  if (!matches(text) || text.includes("hebdo")) continue;
   if (text.length < bestScore) { best = row; bestScore = text.length; }
 }
 return best;
@@ -734,25 +734,57 @@ return done;
 """
 
 
+def _inside_demand(driver: webdriver.Chrome) -> bool:
+    return any(_page_has(driver, marker) for marker in ("version principale", "documents complementaires", "matrice des validateurs", "ajout document"))
+
+
+def _activate_row(driver: webdriver.Chrome, node) -> None:
+    try:
+        ActionChains(driver).move_to_element(node).double_click(node).perform()
+    except WebDriverException:
+        try:
+            node.click()
+        except WebDriverException:
+            driver.execute_script("arguments[0].click()", node)
+    driver.execute_script(
+        """
+        const row = arguments[0].closest(".gridxRow, .dojoxGridRow, [role='row'], tr") || arguments[0];
+        const id = row.getAttribute("rowid");
+        if (!id || !window.dijit) return;
+        dijit.registry.forEach((widget) => {
+          if (!widget || !widget.grid || !widget.grid.row || typeof widget.openItem !== "function") return;
+          try {
+            const item = widget.grid.row(id).item();
+            if (item) widget.openItem(item);
+          } catch (error) {}
+        });
+        """,
+        node,
+    )
+    try:
+        _click(driver, "Ouvrir", exact=True, timeout=2)
+    except RuntimeError:
+        pass
+
+
 def _open_signed_demand(driver: webdriver.Chrome, filename: str) -> None:
-    deadline = time.time() + 20
-    while time.time() < deadline:
-        node = _find_in_frames(driver, _SIGNED_ROW_JS, filename)
-        if node is not None:
-            try:
-                node.click()
-            except WebDriverException:
-                driver.execute_script("arguments[0].click()", node)
-            break
-        time.sleep(0.4)
-    else:
-        raise RuntimeError("Could not open the signed request on Ersal")
-    deadline = time.time() + 25
-    while time.time() < deadline:
-        if any(_page_has(driver, marker) for marker in ("version principale", "documents complementaires", "matrice des validateurs", "ajout document")):
+    if _inside_demand(driver):
+        return
+    deadline = time.time() + 12
+    node = None
+    while time.time() < deadline and node is None:
+        node = _find_in_frames(driver, _SIGNED_ROW_JS, filename) or _find_in_frames(driver, _PDF_JS, filename)
+        if node is None:
+            time.sleep(0.4)
+    if node is not None:
+        _activate_row(driver, node)
+    opened = time.time() + 12
+    while time.time() < opened:
+        if _inside_demand(driver):
             return
         time.sleep(0.4)
-    raise RuntimeError("The Ersal request did not open")
+    if _find_in_frames(driver, _PDF_JS, filename) is None and node is None:
+        raise RuntimeError("The Ersal request did not open")
 
 
 def _download_signed_pdf(driver: webdriver.Chrome, filename: str) -> None:
