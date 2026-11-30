@@ -461,17 +461,22 @@ def _download_target(raw: str) -> Path | None:
     return candidate
 
 
-def _zip(targets: list[Path]) -> bytes:
-    """Zip files as `Resource/file.pdf` so each person's PDFs stay together."""
+def _zip(targets: list[Path], by_month: bool = False) -> bytes:
+    """Zip files. Signed CRAs share one folder named for the month; other exports stay grouped by person."""
     root = DOWNLOADS.resolve()
     buffer = io.BytesIO()
     used: set[str] = set()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         for target in dict.fromkeys(targets):
             relative = target.relative_to(root)
-            name = f"{relative.parts[0]}/{target.name}"
+            if by_month:
+                folder = relative.parts[-2] if len(relative.parts) >= 2 else "signed"
+                name = f"{folder}/{target.name}"
+            else:
+                name = f"{relative.parts[0]}/{target.name}"
             if name in used:
-                name = relative.as_posix()
+                path = Path(name)
+                name = f"{path.parent.as_posix()}/{path.stem}_{len(used)}{path.suffix}"
             used.add(name)
             archive.write(target, name)
     return buffer.getvalue()
@@ -586,7 +591,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(404, "text/plain; charset=utf-8", b"No files to download")
                 return
             name = re.sub(r"[^\w.-]+", "_", query.get("name", ["CRA"])[0]).strip("._") or "CRA"
-            data = _zip(targets)
+            by_month = query.get("layout", [""])[0] == "month"
+            if by_month:
+                months = {target.relative_to(DOWNLOADS.resolve()).parts[-2] for target in targets if len(target.relative_to(DOWNLOADS.resolve()).parts) >= 2}
+                if len(months) == 1:
+                    name = f"CRA_{next(iter(months))}_signed"
+            data = _zip(targets, by_month=by_month)
             self.send_response(200)
             self.send_header("Content-Type", "application/zip")
             self.send_header("Content-Length", str(len(data)))
