@@ -313,8 +313,32 @@ def fetch_signed(driver: webdriver.Chrome, monthly: Path, inbox: Path, username:
     return dest.relative_to(DOWNLOADS).as_posix()
 
 
-def _signed_state(driver: webdriver.Chrome, stem: str) -> str:
-    rows = [row for row in _grid_rows(driver) if stem and stem in _norm(row)]
+def _needles(filename: str) -> tuple[str, str, list[str]]:
+    """Full file stem, the month, and the longest words of the person's name."""
+    stem = Path(filename).stem
+    month = ""
+    name = stem
+    found = re.search(r"(\d{2})-(\d{4})$", stem)
+    if found:
+        month = _norm(f"{found.group(1)}-{found.group(2)}")
+        name = stem[: found.start()]
+    name = re.sub(r"^CRA[_\s-]*", "", name, flags=re.IGNORECASE)
+    words = sorted((word for word in _norm(name).split() if len(word) >= 4), key=len, reverse=True)
+    return _norm(stem), month, words[:3]
+
+
+def _row_matches(row: str, stem: str, month: str, words: list[str]) -> bool:
+    text = _norm(row)
+    if stem and stem in text:
+        return True
+    if not month or month not in text:
+        return False
+    return any(word in text for word in words)
+
+
+def _signed_state(driver: webdriver.Chrome, filename: str) -> str:
+    stem, month, words = _needles(filename)
+    rows = [row for row in _grid_rows(driver) if _row_matches(row, stem, month, words)]
     if not rows:
         return ""
     if any("demande signee" in _norm(row) for row in rows):
@@ -322,47 +346,108 @@ def _signed_state(driver: webdriver.Chrome, stem: str) -> str:
     return "unsigned"
 
 
+def _raise_if_found(state: str) -> bool:
+    if state == "signed":
+        return True
+    if state == "unsigned":
+        raise RuntimeError(NOT_SIGNED)
+    return False
+
+
 def _find_signed_row(driver: webdriver.Chrome, filename: str) -> None:
-    stem = _norm(Path(filename).stem)
-    for _attempt in range(8):
-        state = _signed_state(driver, stem)
-        if state == "signed":
-            return
-        if state == "unsigned":
-            raise RuntimeError(NOT_SIGNED)
-        try:
-            _click(driver, "Réinitialiser", exact=True, timeout=1.5)
-        except RuntimeError:
-            pass
-        time.sleep(1.5)
-    _open_search(driver, Path(filename).stem)
-    for _attempt in range(8):
-        state = _signed_state(driver, stem)
-        if state == "signed":
-            return
-        if state == "unsigned":
-            raise RuntimeError(NOT_SIGNED)
-        time.sleep(1.5)
-    raise RuntimeError("This export has no request on Ersal.")
-
-
-def _open_search(driver: webdriver.Chrome, stem: str) -> None:
-    for label in ("Recherche des demandes", "Mes demandes"):
+    query = Path(filename).stem
+    for label in ("Mes demandes", "Initiateur", "Recherche des demandes"):
         try:
             _press(driver, label, timeout=3)
             time.sleep(1)
             break
         except RuntimeError:
             continue
+    for _attempt in range(5):
+        if _raise_if_found(_signed_state(driver, filename)):
+            return
+        _scroll_list(driver)
+        try:
+            _click(driver, "Réinitialiser", exact=True, timeout=1.5)
+        except RuntimeError:
+            pass
+        time.sleep(1.2)
+    _step("Searching the list")
+    _filter_list(driver, query)
+    for _attempt in range(6):
+        if _raise_if_found(_signed_state(driver, filename)):
+            return
+        if not _next_page(driver):
+            time.sleep(1.2)
+            continue
+        time.sleep(1.2)
+    raise RuntimeError(f"This export has no request on Ersal. Chrome showed {_page_clue(driver)}")
+
+
+def _filter_list(driver: webdriver.Chrome, query: str) -> None:
+    try:
+        _press(driver, "Filtrer", timeout=2)
+        time.sleep(0.6)
+    except RuntimeError:
+        pass
     field = _search_box(driver)
     if field is None:
         return
-    _write(driver, field, stem, require=False)
+    _write(driver, field, query, require=False)
     try:
         field.send_keys(Keys.ENTER)
     except WebDriverException:
         pass
+    for label in ("Rechercher", "OK", "Filtrer"):
+        try:
+            _click(driver, label, exact=True, timeout=2)
+            break
+        except RuntimeError:
+            continue
     time.sleep(1.5)
+
+
+def _scroll_list(driver: webdriver.Chrome) -> None:
+    script = """
+    const node = document.querySelector(".gridxVScroller, .gridxBody, .dojoxGridScrollbox");
+    if (!node) return false;
+    node.scrollTop = Math.min(node.scrollTop + node.clientHeight, node.scrollHeight);
+    return true;
+    """
+    driver.switch_to.default_content()
+    _run_in_frames(driver, script, 0)
+    driver.switch_to.default_content()
+
+
+def _run_in_frames(driver: webdriver.Chrome, script: str, depth: int) -> None:
+    try:
+        driver.execute_script(script)
+    except WebDriverException:
+        pass
+    if depth >= 3:
+        return
+    frames = driver.find_elements(By.CSS_SELECTOR, "iframe, frame")
+    for frame in frames:
+        try:
+            driver.switch_to.frame(frame)
+        except WebDriverException:
+            continue
+        _run_in_frames(driver, script, depth + 1)
+        try:
+            driver.switch_to.parent_frame()
+        except WebDriverException:
+            driver.switch_to.default_content()
+            return
+
+
+def _next_page(driver: webdriver.Chrome) -> bool:
+    for label in ("Page suivante", "Suivant", "Suivant >"):
+        try:
+            _click(driver, label, exact=True, timeout=1.2)
+            return True
+        except RuntimeError:
+            continue
+    return False
 
 
 def _search_box(driver: webdriver.Chrome):
@@ -373,8 +458,11 @@ def _search_box(driver: webdriver.Chrome):
       if (box.width < 2 || box.height < 2) return false;
       const type = (node.type || "").toLowerCase();
       if (type === "password" || type === "hidden" || type === "file" || type === "checkbox") return false;
-      const hint = ((node.placeholder || "") + " " + (node.getAttribute("aria-label") || "") + " " + (node.title || "")).toLowerCase();
-      return hint.includes("recherch") || hint.includes("search") || type === "search";
+      const id = node.id || "";
+      const label = id && document.querySelector(`label[for="${id.replace(/"/g, "")}"]`);
+      const hint = ((node.placeholder || "") + " " + (node.getAttribute("aria-label") || "") + " " + (node.title || "") + " " + (node.name || "") + " " + (label && label.innerText || "") + " " + (node.className || "")).toLowerCase();
+      if (hint.includes("recherch") || hint.includes("search") || hint.includes("filtr") || type === "search") return true;
+      return Boolean(node.closest(".dijitToolbar, .gridxBar, .ecmSearch, .searchPane"));
     }) || null;
     """
     driver.switch_to.default_content()
@@ -411,7 +499,7 @@ _ROWS_JS = """
 const out = [];
 const seen = new Set();
 const norm = (value) => (value || "").normalize("NFD").replace(/[\\u0300-\\u036f]/g, "").replace(/\\s+/g, " ").trim().toLowerCase();
-for (const row of document.querySelectorAll(".gridxRow, [role='row'], tr")) {
+for (const row of document.querySelectorAll(".gridxRow, .dojoxGridRow, [rowid], [role='row'], tr")) {
   const box = row.getBoundingClientRect();
   if (box.width < 2 || box.height < 2) continue;
   const titles = [...row.querySelectorAll("[title]")].map((node) => node.getAttribute("title") || "").join(" ");
@@ -460,16 +548,22 @@ def _collect_rows(driver: webdriver.Chrome, found: list[str], depth: int) -> Non
 
 _SIGNED_ROW_JS = """
 const filename = arguments[0];
-const norm = (value) => (value || "").normalize("NFD").replace(/[\\u0300-\\u036f]/g, "").replace(/\\s+/g, " ").trim().toLowerCase();
-const wanted = norm(filename.replace(/\\.pdf$/i, ""));
+const fold = (value) => (value || "").normalize("NFD").replace(/[\\u0300-\\u036f]/g, "").replace(/[^a-z0-9]+/gi, " ").trim().toLowerCase();
+const stem = fold(filename.replace(/\\.pdf$/i, ""));
+const monthMatch = filename.match(/(\\d{2})-(\\d{4})/);
+const month = monthMatch ? fold(monthMatch[1] + "-" + monthMatch[2]) : "";
+const name = filename.replace(/\\.pdf$/i, "").replace(/_\\d{2}-\\d{4}$/, "").replace(/^CRA[_\\s-]*/i, "");
+const words = fold(name).split(" ").filter((word) => word.length >= 4).sort((a, b) => b.length - a.length).slice(0, 3);
+const blobOf = (row) => fold((row.innerText || "") + " " + [...row.querySelectorAll("[title]")].map((node) => node.getAttribute("title") || "").join(" "));
+const matches = (text) => Boolean((stem && text.includes(stem)) || (month && text.includes(month) && words.some((word) => text.includes(word))));
 let best = null;
 let bestScore = Infinity;
-for (const row of document.querySelectorAll(".gridxRow, [role='row'], tr")) {
+for (const row of document.querySelectorAll(".gridxRow, .dojoxGridRow, [rowid], [role='row'], tr")) {
   const box = row.getBoundingClientRect();
   if (box.width < 2 || box.height < 2) continue;
-  const text = norm(row.innerText || "");
-  if (!text.includes(wanted) || !text.includes("demande signee")) continue;
-  const cell = [...row.querySelectorAll("a, td, span, .gridxCell")].find((node) => norm(node.innerText || node.getAttribute("title") || "").includes(wanted)) || row;
+  const text = blobOf(row);
+  if (!matches(text) || !text.includes("demande signee")) continue;
+  const cell = [...row.querySelectorAll("a, td, span, .gridxCell")].find((node) => matches(blobOf(node))) || row;
   if (text.length < bestScore) { best = cell; bestScore = text.length; }
 }
 return best;
@@ -477,16 +571,21 @@ return best;
 
 _PDF_JS = """
 const filename = arguments[0];
-const norm = (value) => (value || "").normalize("NFD").replace(/[\\u0300-\\u036f]/g, "").replace(/\\s+/g, " ").trim().toLowerCase();
-const wanted = norm(filename);
+const fold = (value) => (value || "").normalize("NFD").replace(/[\\u0300-\\u036f]/g, "").replace(/[^a-z0-9]+/gi, " ").trim().toLowerCase();
+const stem = fold(filename.replace(/\\.pdf$/i, ""));
+const monthMatch = filename.match(/(\\d{2})-(\\d{4})/);
+const month = monthMatch ? fold(monthMatch[1] + "-" + monthMatch[2]) : "";
+const name = filename.replace(/\\.pdf$/i, "").replace(/_\\d{2}-\\d{4}$/, "").replace(/^CRA[_\\s-]*/i, "");
+const words = fold(name).split(" ").filter((word) => word.length >= 4).sort((a, b) => b.length - a.length).slice(0, 3);
+const matches = (text) => Boolean((stem && text.includes(stem)) || (month && text.includes(month) && words.some((word) => text.includes(word))));
 let best = null;
 let bestScore = Infinity;
-for (const row of document.querySelectorAll(".gridxRow, [role='row'], tr")) {
+for (const row of document.querySelectorAll(".gridxRow, .dojoxGridRow, [rowid], [role='row'], tr")) {
   const box = row.getBoundingClientRect();
   if (box.width < 2 || box.height < 2) continue;
   const titles = [...row.querySelectorAll("[title]")].map((node) => node.getAttribute("title") || "").join(" ");
-  const text = norm((row.innerText || "") + " " + titles);
-  if (!text.includes(wanted) || text.includes("demande signee") || text.includes("hebdo")) continue;
+  const text = fold((row.innerText || "") + " " + titles);
+  if (!matches(text) || text.includes("demande signee") || text.includes("hebdo")) continue;
   if (text.length < bestScore) { best = row; bestScore = text.length; }
 }
 return best;
