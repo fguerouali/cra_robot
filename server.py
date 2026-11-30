@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, urlparse
 
 from pypdf import PdfReader
 
-from eparapheur import billable_days, form_settings, save_form, start as start_eparapheur, status as epar_status
+from eparapheur import billable_days, form_settings, save_form, start as start_eparapheur, start_signed, status as epar_status
 from paths import HAND_FONT, INDEX, LOGS, SIGNIN_PAGE
 from signature import remove_signature, save_signature, signature_status, SIGNATURE
 
@@ -363,6 +363,48 @@ def _queue_eparapheur(entry_id: str) -> None:
     )
 
 
+def _queue_signed(entry_id: str) -> None:
+    """Download the signed CRA for this successful export when Ersal marks it signed."""
+    entry_id = entry_id.strip()
+    if not entry_id:
+        raise ValueError("Choose an export")
+    entry = next((item for item in history() if item.get("id") == entry_id), None)
+    if entry is None:
+        raise ValueError("That export no longer exists")
+    if entry.get("status") != "ok":
+        raise ValueError("Only a successful export can download a signed CRA")
+    monthly = None
+    for raw in entry.get("files") or []:
+        target = _download_target(raw)
+        if target is None or target.suffix.casefold() != ".pdf" or "_hebdo" in target.name:
+            continue
+        monthly = target
+        break
+    if monthly is None:
+        raise ValueError("This export has no monthly PDF")
+    start_signed(
+        entry_id,
+        monthly,
+        run_id=str(entry.get("run_id") or ""),
+        resource_name=str(entry.get("resource_name") or ""),
+        on_log=_signed_logger(str(entry.get("run_id") or ""), str(entry.get("resource_name") or "")),
+    )
+
+
+def _signed_logger(run_id: str, resource_name: str):
+    path = _run_log(run_id)
+    who = resource_name or "this export"
+
+    def write(text: str, level: str = "step") -> None:
+        if path is None:
+            return
+        _log_begin(path)
+        line = text if text.startswith("Signed CRA ·") else f"Signed CRA · {who} · {text}"
+        log(line, level)
+
+    return write
+
+
 def _epar_logger(run_id: str, resource_name: str):
     """Append Eparapheur lines to this run's log, the file the Logs button reads."""
     path = _run_log(run_id)
@@ -596,6 +638,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/eparapheur":
                 _queue_eparapheur(str(payload.get("id", "")))
+                self._send(202, "application/json", json.dumps(epar_status()).encode())
+                return
+            if path == "/api/eparapheur/signed":
+                _queue_signed(str(payload.get("id", "")))
                 self._send(202, "application/json", json.dumps(epar_status()).encode())
                 return
             if path == "/api/resources":

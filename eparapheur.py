@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import threading
 import time
 import traceback
@@ -27,18 +28,20 @@ from selenium.common.exceptions import (
 )
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.common.selenium_manager import SeleniumManager
 
-from paths import EPARAPHEUR, EPARAPHEUR_PROFILE, SHOTS
+from paths import DATA, DOWNLOADS, EPARAPHEUR, EPARAPHEUR_PROFILE, SHOTS
 
 ERSAL_URL = "https://ersal-prd.attijariwafa.net/navigator/"
 DOCUMENT_TYPE = "Compte Rendu d'Activité"
 PROJECT_CODE = "0"
 
 _lock = threading.Lock()
-_job = {"running": False, "entry_id": "", "run_id": "", "step": "", "error": ""}
+_job = {"running": False, "entry_id": "", "run_id": "", "step": "", "error": "", "mode": "", "file": ""}
+NOT_SIGNED = "Demande non signée encore."
 _listener = None
 
 _FIND_JS = """
@@ -219,8 +222,8 @@ def start(entry_id: str, monthly: Path, weekly: Path, month_value: str, days: st
         raise ValueError("This export was already sent to Eparapheur")
     with _lock:
         if _job["running"]:
-            raise ValueError("An Eparapheur send is already running")
-        _job.update(running=True, entry_id=entry_id, run_id=run_id, step="Starting", error="")
+            raise ValueError("Ersal is already in use. Wait for it to finish.")
+        _job.update(running=True, entry_id=entry_id, run_id=run_id, step="Starting", error="", mode="send", file="")
         global _listener
         _listener = on_log
     threading.Thread(
@@ -229,6 +232,407 @@ def start(entry_id: str, monthly: Path, weekly: Path, month_value: str, days: st
         args=(entry_id, monthly, weekly, month_value, days, settings, resource_name),
         daemon=True,
     ).start()
+
+
+def start_signed(entry_id: str, monthly: Path, run_id: str = "", resource_name: str = "", on_log=None) -> None:
+    """Open the Ersal request for this export and download the CRA when it is signed."""
+    settings = _load()
+    if not settings.get("username") or not settings.get("password"):
+        raise ValueError("Add the Ersal username and password in Settings first")
+    with _lock:
+        if _job["running"]:
+            raise ValueError("Ersal is already in use. Wait for it to finish.")
+        _job.update(running=True, entry_id=entry_id, run_id=run_id, step="Starting", error="", mode="signed", file="")
+        global _listener
+        _listener = on_log
+    threading.Thread(
+        target=_run_signed,
+        name="signed-cra",
+        args=(monthly, settings, resource_name),
+        daemon=True,
+    ).start()
+
+
+def _run_signed(monthly: Path, settings: dict, resource_name: str) -> None:
+    global _listener
+    driver = None
+    error = ""
+    saved = ""
+    who = resource_name or "this export"
+    inbox = DATA / "signed-tmp"
+    _emit(f"Signed CRA · {who} · Starting")
+    try:
+        inbox.mkdir(parents=True, exist_ok=True)
+        for old in inbox.iterdir():
+            if old.is_file():
+                old.unlink()
+        driver = _chrome(inbox)
+        saved = fetch_signed(
+            driver,
+            monthly,
+            inbox,
+            username=settings.get("username") or "",
+            password=settings.get("password") or "",
+        )
+        _emit(f"Signed CRA · {who} · Downloaded", "ok")
+    except Exception as exc:
+        traceback.print_exc()
+        error = _readable(exc)
+        if error == "The send to Eparapheur stopped unexpectedly.":
+            error = "The signed CRA download stopped unexpectedly."
+        _emit(f"Signed CRA · {who} · {error}", "error")
+        if driver is not None:
+            _snap(driver)
+    finally:
+        if driver is not None:
+            try:
+                driver.quit()
+            except Exception:
+                pass
+        with _lock:
+            _listener = None
+            _job.update(running=False, run_id="", step="", error=error, file=saved)
+
+
+def fetch_signed(driver: webdriver.Chrome, monthly: Path, inbox: Path, username: str, password: str) -> str:
+    """Return the signed PDF path relative to the downloads folder."""
+    _step("Signing in")
+    _login(driver, username, password)
+    _step("Looking up the request")
+    _find_signed_row(driver, monthly.name)
+    _step("Opening the request")
+    _open_signed_demand(driver, monthly.name)
+    _step("Downloading")
+    before = {path.name for path in inbox.iterdir()}
+    _download_signed_pdf(driver, monthly.name)
+    downloaded = _wait_pdf(inbox, before)
+    dest = monthly.with_name(f"{monthly.stem}_signe.pdf")
+    if dest.exists():
+        dest.unlink()
+    shutil.move(str(downloaded), dest)
+    return dest.relative_to(DOWNLOADS).as_posix()
+
+
+def _signed_state(driver: webdriver.Chrome, stem: str) -> str:
+    rows = [row for row in _grid_rows(driver) if stem and stem in _norm(row)]
+    if not rows:
+        return ""
+    if any("demande signee" in _norm(row) for row in rows):
+        return "signed"
+    return "unsigned"
+
+
+def _find_signed_row(driver: webdriver.Chrome, filename: str) -> None:
+    stem = _norm(Path(filename).stem)
+    for _attempt in range(8):
+        state = _signed_state(driver, stem)
+        if state == "signed":
+            return
+        if state == "unsigned":
+            raise RuntimeError(NOT_SIGNED)
+        try:
+            _click(driver, "Réinitialiser", exact=True, timeout=1.5)
+        except RuntimeError:
+            pass
+        time.sleep(1.5)
+    _open_search(driver, Path(filename).stem)
+    for _attempt in range(8):
+        state = _signed_state(driver, stem)
+        if state == "signed":
+            return
+        if state == "unsigned":
+            raise RuntimeError(NOT_SIGNED)
+        time.sleep(1.5)
+    raise RuntimeError("This export has no request on Ersal.")
+
+
+def _open_search(driver: webdriver.Chrome, stem: str) -> None:
+    for label in ("Recherche des demandes", "Mes demandes"):
+        try:
+            _press(driver, label, timeout=3)
+            time.sleep(1)
+            break
+        except RuntimeError:
+            continue
+    field = _search_box(driver)
+    if field is None:
+        return
+    _write(driver, field, stem, require=False)
+    try:
+        field.send_keys(Keys.ENTER)
+    except WebDriverException:
+        pass
+    time.sleep(1.5)
+
+
+def _search_box(driver: webdriver.Chrome):
+    script = """
+    const nodes = [...document.querySelectorAll("input")];
+    return nodes.find((node) => {
+      const box = node.getBoundingClientRect();
+      if (box.width < 2 || box.height < 2) return false;
+      const type = (node.type || "").toLowerCase();
+      if (type === "password" || type === "hidden" || type === "file" || type === "checkbox") return false;
+      const hint = ((node.placeholder || "") + " " + (node.getAttribute("aria-label") || "") + " " + (node.title || "")).toLowerCase();
+      return hint.includes("recherch") || hint.includes("search") || type === "search";
+    }) || null;
+    """
+    driver.switch_to.default_content()
+    return _search_box_here(driver, script, 0)
+
+
+def _search_box_here(driver: webdriver.Chrome, script: str, depth: int):
+    try:
+        found = driver.execute_script(script)
+    except WebDriverException:
+        found = None
+    if found is not None:
+        return found
+    if depth >= 3:
+        return None
+    frames = driver.find_elements(By.CSS_SELECTOR, "iframe, frame")
+    for frame in frames:
+        try:
+            driver.switch_to.frame(frame)
+        except WebDriverException:
+            continue
+        found = _search_box_here(driver, script, depth + 1)
+        if found is not None:
+            return found
+        try:
+            driver.switch_to.parent_frame()
+        except WebDriverException:
+            driver.switch_to.default_content()
+            return None
+    return None
+
+
+_ROWS_JS = """
+const out = [];
+const seen = new Set();
+const norm = (value) => (value || "").normalize("NFD").replace(/[\\u0300-\\u036f]/g, "").replace(/\\s+/g, " ").trim().toLowerCase();
+for (const row of document.querySelectorAll(".gridxRow, [role='row'], tr")) {
+  const box = row.getBoundingClientRect();
+  if (box.width < 2 || box.height < 2) continue;
+  const titles = [...row.querySelectorAll("[title]")].map((node) => node.getAttribute("title") || "").join(" ");
+  const text = ((row.innerText || "") + " " + titles).replace(/\\s+/g, " ").trim();
+  const folded = norm(text);
+  if (!folded || folded.length < 3 || seen.has(folded)) continue;
+  if (folded.includes("nom du document") && folded.includes("statut")) continue;
+  seen.add(folded);
+  out.push(text);
+}
+return out;
+"""
+
+
+def _grid_rows(driver: webdriver.Chrome) -> list[str]:
+    driver.switch_to.default_content()
+    found: list[str] = []
+    _collect_rows(driver, found, 0)
+    driver.switch_to.default_content()
+    return found
+
+
+def _collect_rows(driver: webdriver.Chrome, found: list[str], depth: int) -> None:
+    try:
+        rows = driver.execute_script(_ROWS_JS) or []
+    except WebDriverException:
+        rows = []
+    for row in rows:
+        if row not in found:
+            found.append(row)
+    if depth >= 3:
+        return
+    frames = driver.find_elements(By.CSS_SELECTOR, "iframe, frame")
+    for frame in frames:
+        try:
+            driver.switch_to.frame(frame)
+        except WebDriverException:
+            continue
+        _collect_rows(driver, found, depth + 1)
+        try:
+            driver.switch_to.parent_frame()
+        except WebDriverException:
+            driver.switch_to.default_content()
+            return
+
+
+_SIGNED_ROW_JS = """
+const filename = arguments[0];
+const norm = (value) => (value || "").normalize("NFD").replace(/[\\u0300-\\u036f]/g, "").replace(/\\s+/g, " ").trim().toLowerCase();
+const wanted = norm(filename.replace(/\\.pdf$/i, ""));
+let best = null;
+let bestScore = Infinity;
+for (const row of document.querySelectorAll(".gridxRow, [role='row'], tr")) {
+  const box = row.getBoundingClientRect();
+  if (box.width < 2 || box.height < 2) continue;
+  const text = norm(row.innerText || "");
+  if (!text.includes(wanted) || !text.includes("demande signee")) continue;
+  const cell = [...row.querySelectorAll("a, td, span, .gridxCell")].find((node) => norm(node.innerText || node.getAttribute("title") || "").includes(wanted)) || row;
+  if (text.length < bestScore) { best = cell; bestScore = text.length; }
+}
+return best;
+"""
+
+_PDF_JS = """
+const filename = arguments[0];
+const norm = (value) => (value || "").normalize("NFD").replace(/[\\u0300-\\u036f]/g, "").replace(/\\s+/g, " ").trim().toLowerCase();
+const wanted = norm(filename);
+let best = null;
+let bestScore = Infinity;
+for (const row of document.querySelectorAll(".gridxRow, [role='row'], tr")) {
+  const box = row.getBoundingClientRect();
+  if (box.width < 2 || box.height < 2) continue;
+  const titles = [...row.querySelectorAll("[title]")].map((node) => node.getAttribute("title") || "").join(" ");
+  const text = norm((row.innerText || "") + " " + titles);
+  if (!text.includes(wanted) || text.includes("demande signee") || text.includes("hebdo")) continue;
+  if (text.length < bestScore) { best = row; bestScore = text.length; }
+}
+return best;
+"""
+
+_ACTION_DOWNLOAD_JS = """
+const filename = arguments[0];
+const norm = (value) => (value || "").normalize("NFD").replace(/[\\u0300-\\u036f]/g, "").replace(/\\s+/g, " ").trim().toLowerCase();
+const wanted = norm(filename);
+if (!window.dijit || !window.ecm || !window.ecm.model || !ecm.model.desktop) return false;
+let done = false;
+dijit.registry.forEach((widget) => {
+  if (done || !widget || !widget.grid) return;
+  const result = widget.getResultSet && widget.getResultSet();
+  const items = (result && result.items) || [];
+  const desktop = ecm.model.desktop;
+  const handler = desktop.getActionsHandler && desktop.getActionsHandler();
+  for (const item of items) {
+    const name = norm(item && item.name);
+    if (!name.includes(wanted) || name.includes("hebdo")) continue;
+    if (handler && item.repository && typeof handler.actionDownload === "function") {
+      handler.actionDownload(item.repository, [item], null, null, result);
+      done = true;
+      return;
+    }
+    if (typeof item.download === "function") {
+      item.download();
+      done = true;
+      return;
+    }
+  }
+});
+return done;
+"""
+
+
+def _open_signed_demand(driver: webdriver.Chrome, filename: str) -> None:
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        node = _find_in_frames(driver, _SIGNED_ROW_JS, filename)
+        if node is not None:
+            try:
+                node.click()
+            except WebDriverException:
+                driver.execute_script("arguments[0].click()", node)
+            break
+        time.sleep(0.4)
+    else:
+        raise RuntimeError("Could not open the signed request on Ersal")
+    deadline = time.time() + 25
+    while time.time() < deadline:
+        if any(_page_has(driver, marker) for marker in ("version principale", "documents complementaires", "matrice des validateurs", "ajout document")):
+            return
+        time.sleep(0.4)
+    raise RuntimeError("The Ersal request did not open")
+
+
+def _download_signed_pdf(driver: webdriver.Chrome, filename: str) -> None:
+    node = _find_in_frames(driver, _PDF_JS, filename)
+    if node is not None:
+        try:
+            ActionChains(driver).move_to_element(node).context_click(node).perform()
+            time.sleep(0.5)
+            _click(driver, "Télécharger", exact=True, timeout=4)
+            time.sleep(0.6)
+            try:
+                _click(driver, "Télécharger", exact=True, timeout=2)
+            except RuntimeError:
+                pass
+            return
+        except RuntimeError:
+            pass
+    if _action_download(driver, filename):
+        return
+    raise RuntimeError("Could not download the signed CRA from Ersal.")
+
+
+def _action_download(driver: webdriver.Chrome, filename: str) -> bool:
+    driver.switch_to.default_content()
+    return bool(_action_download_here(driver, filename, 0))
+
+
+def _action_download_here(driver: webdriver.Chrome, filename: str, depth: int) -> bool:
+    try:
+        if driver.execute_script(_ACTION_DOWNLOAD_JS, filename):
+            return True
+    except WebDriverException:
+        pass
+    if depth >= 3:
+        return False
+    frames = driver.find_elements(By.CSS_SELECTOR, "iframe, frame")
+    for frame in frames:
+        try:
+            driver.switch_to.frame(frame)
+        except WebDriverException:
+            continue
+        if _action_download_here(driver, filename, depth + 1):
+            return True
+        try:
+            driver.switch_to.parent_frame()
+        except WebDriverException:
+            driver.switch_to.default_content()
+            return False
+    return False
+
+
+def _find_in_frames(driver: webdriver.Chrome, script: str, argument: str):
+    driver.switch_to.default_content()
+    return _find_in_frames_here(driver, script, argument, 0)
+
+
+def _find_in_frames_here(driver: webdriver.Chrome, script: str, argument: str, depth: int):
+    try:
+        found = driver.execute_script(script, argument)
+    except WebDriverException:
+        found = None
+    if found is not None:
+        return found
+    if depth >= 3:
+        return None
+    frames = driver.find_elements(By.CSS_SELECTOR, "iframe, frame")
+    for frame in frames:
+        try:
+            driver.switch_to.frame(frame)
+        except WebDriverException:
+            continue
+        found = _find_in_frames_here(driver, script, argument, depth + 1)
+        if found is not None:
+            return found
+        try:
+            driver.switch_to.parent_frame()
+        except WebDriverException:
+            driver.switch_to.default_content()
+            return None
+    return None
+
+
+def _wait_pdf(folder: Path, before: set[str]) -> Path:
+    deadline = time.time() + 40
+    while time.time() < deadline:
+        fresh = [path for path in folder.iterdir() if path.is_file() and path.name not in before and path.suffix.casefold() == ".pdf"]
+        partial = [path for path in folder.iterdir() if path.suffix.casefold() == ".crdownload"]
+        if fresh and not partial:
+            return max(fresh, key=lambda path: path.stat().st_mtime)
+        time.sleep(0.4)
+    raise RuntimeError("Ersal did not start the signed CRA download.")
 
 
 def billable_days(path: Path) -> str:
@@ -1284,7 +1688,7 @@ def _error_text(driver: webdriver.Chrome) -> str:
     return found[0] if found else ""
 
 
-def _chrome() -> webdriver.Chrome:
+def _chrome(download_dir: Path | None = None) -> webdriver.Chrome:
     """Headless on the server: a disconnected remote desktop makes a visible window stall."""
     EPARAPHEUR_PROFILE.mkdir(parents=True, exist_ok=True)
     options = Options()
@@ -1309,15 +1713,17 @@ def _chrome() -> webdriver.Chrome:
     options.add_argument("--no-first-run")
     options.add_argument("--no-default-browser-check")
     options.add_argument("--disable-search-engine-choice-screen")
-    options.add_experimental_option(
-        "prefs",
-        {
-            "credentials_enable_service": False,
-            "profile.password_manager_enabled": False,
-            "download.prompt_for_download": False,
-            "plugins.always_open_pdf_externally": True,
-        },
-    )
+    prefs = {
+        "credentials_enable_service": False,
+        "profile.password_manager_enabled": False,
+        "download.prompt_for_download": False,
+        "plugins.always_open_pdf_externally": True,
+    }
+    if download_dir is not None:
+        download_dir.mkdir(parents=True, exist_ok=True)
+        prefs["download.default_directory"] = str(download_dir)
+        prefs["download.directory_upgrade"] = True
+    options.add_experimental_option("prefs", prefs)
     driver_path = os.getenv("CHROMEDRIVER", "").strip() or SeleniumManager().binary_paths(
         ["--browser", "chrome", "--skip-driver-in-path"]
     )["driver_path"]
@@ -1326,6 +1732,15 @@ def _chrome() -> webdriver.Chrome:
     if headless:
         agent = driver.execute_script("return navigator.userAgent").replace("HeadlessChrome", "Chrome")
         driver.execute_cdp_cmd("Network.setUserAgentOverride", {"userAgent": agent})
+    if download_dir is not None:
+        payload = {"behavior": "allow", "downloadPath": str(download_dir), "eventsEnabled": True}
+        try:
+            driver.execute_cdp_cmd("Browser.setDownloadBehavior", payload)
+        except WebDriverException:
+            try:
+                driver.execute_cdp_cmd("Page.setDownloadBehavior", {"behavior": "allow", "downloadPath": str(download_dir)})
+            except WebDriverException:
+                pass
     return driver
 
 

@@ -1214,7 +1214,20 @@
       }
       const job = data.eparapheur || {};
       if (ui.eparJob && ui.eparJob.running && !job.running) {
-        toast(job.error || "Sent to Eparapheur", job.error ? "error" : "success");
+        if ((ui.eparJob.mode || job.mode) === "signed") {
+          if (job.error) toast(job.error, "error");
+          else toast("Signed CRA downloaded");
+          if (!job.error && job.file) {
+            const link = document.createElement("a");
+            link.href = "/download?path=" + encodeURIComponent(job.file);
+            link.download = "";
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+          }
+        } else {
+          toast(job.error || "Sent to Eparapheur", job.error ? "error" : "success");
+        }
       }
       ui.eparJob = job;
 
@@ -1749,7 +1762,7 @@
       const live = ui.data.current_run;
       const key = JSON.stringify([history.map((e) => [e.id || e.started_at, e.status, e.finished_at, (e.files || []).length]), running(), live?.run_id, live?.index,
         resources().map((r) => r.name), ui.filter, ui.status, ui.historyLimit, ui.data.logged_runs, runBlocked(),
-        epar.running, epar.entry_id, epar.step, epar.sent]);
+        epar.running, epar.entry_id, epar.step, epar.mode, epar.sent]);
       if (ui.keys.activity === key) return;
       ui.keys.activity = key;
 
@@ -1854,7 +1867,7 @@
           ? `<span class="rr-state is-active" title="Retrying">${mark("active")}<span class="sr-only">Retrying</span></span>`
           : `<span class="rr-state is-${ok ? "done" : "failed"}" title="${ok ? "Exported" : stopped ? "Stopped" : "Failed"}">${mark(ok ? "done" : "failed")}<span class="sr-only">${ok ? "Exported" : stopped ? "Stopped" : "Failed"}</span></span>`}
         <div style="min-width:0"><p class="rr-name" title="${name}">${name}</p>${body}</div>
-        <div class="rr-side">${eparButton(item)}${canRetry(item, run)
+        <div class="rr-side">${eparButton(item)}${signedButton(item)}${canRetry(item, run)
           ? `<button class="btn btn-secondary btn-xs" type="button" data-retry-one="${esc(item.name)}" data-run="${esc(run.id)}" data-month="${esc(run.month)}" aria-label="Retry ${name}"${blockedAttr()}>${ICON.retry}Retry</button>` : ""}<span class="rr-time">${esc(duration(entry))}</span></div>
       </li>`;
     }
@@ -1869,10 +1882,21 @@
       if (!weekly || !monthly) return "";
       const job = ui.data.eparapheur || {};
       const sent = (job.sent || []).includes(item.entry.id);
-      const busy = Boolean(job.running && job.entry_id === item.entry.id);
+      const busy = Boolean(job.running && job.mode !== "signed" && job.entry_id === item.entry.id);
       const label = busy ? (job.step || "Sending") : sent ? "Sent" : "Eparapheur";
       const title = sent ? "Already sent to Eparapheur" : "Send the monthly and weekly PDFs to Eparapheur";
       return `<button class="btn btn-secondary btn-xs" type="button" data-epar="${esc(item.entry.id)}" title="${esc(title)}"${busy || sent || job.running ? " disabled" : ""}>${esc(label)}</button>`;
+    }
+
+    function signedButton(item) {
+      if (item.state !== "ok" || !item.entry?.id) return "";
+      const monthly = (item.entry.files || []).some((file) => !isWeekly(file.path));
+      if (!monthly) return "";
+      const job = ui.data.eparapheur || {};
+      const busy = Boolean(job.running && job.mode === "signed" && job.entry_id === item.entry.id);
+      const label = busy ? (job.step || "Checking") : "Signed CRA";
+      const title = "Open this export on Ersal and download the CRA when the request is signed";
+      return `<button class="btn btn-secondary btn-xs" type="button" data-signed="${esc(item.entry.id)}" title="${esc(title)}"${job.running ? " disabled" : ""}>${esc(label)}</button>`;
     }
 
     document.addEventListener("click", (event) => {
@@ -1880,6 +1904,12 @@
       if (epar) {
         if (epar.disabled) return;
         post("/api/eparapheur", { id: epar.dataset.epar }).then(() => refresh()).catch((error) => toast(error.message, "error"));
+        return;
+      }
+      const signed = event.target.closest("[data-signed]");
+      if (signed) {
+        if (signed.disabled) return;
+        post("/api/eparapheur/signed", { id: signed.dataset.signed }).then(() => refresh()).catch((error) => toast(error.message, "error"));
         return;
       }
       const one = event.target.closest("[data-retry-one]");

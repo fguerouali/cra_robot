@@ -38,7 +38,7 @@ Start-Sleep -Seconds 2
 
 Write-Host "Copying $Source to $app"
 robocopy $Source $app /MIR /NFL /NDL /NJH /NP `
-    /XD .git .github .agents .venv __pycache__ chrome-profile downloads logs docker `
+    /XD .git .github .agents .venv __pycache__ chrome-profile downloads logs docker extension `
     /XF .env runs.jsonl runs.jsonl.bak session.json | Out-Null
 if ($LASTEXITCODE -ge 8) { throw "robocopy failed with code $LASTEXITCODE" }
 $global:LASTEXITCODE = 0
