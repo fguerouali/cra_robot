@@ -40,7 +40,7 @@ DOCUMENT_TYPE = "Compte Rendu d'Activité"
 PROJECT_CODE = "0"
 
 _lock = threading.Lock()
-_job = {"running": False, "entry_id": "", "run_id": "", "step": "", "error": "", "mode": "", "file": ""}
+_job = {"running": False, "entry_id": "", "run_id": "", "step": "", "error": "", "mode": "", "file": "", "files": [], "prefix": ""}
 NOT_SIGNED = "Demande non signée encore."
 _listener = None
 
@@ -198,6 +198,7 @@ def save_form(payload: dict) -> None:
 def status() -> dict:
     with _lock:
         job = dict(_job)
+        job["files"] = list(_job.get("files") or [])
     job["sent"] = list(_load().get("sent") or {})
     return job
 
@@ -223,7 +224,7 @@ def start(entry_id: str, monthly: Path, weekly: Path, month_value: str, days: st
     with _lock:
         if _job["running"]:
             raise ValueError("Ersal is already in use. Wait for it to finish.")
-        _job.update(running=True, entry_id=entry_id, run_id=run_id, step="Starting", error="", mode="send", file="")
+        _job.update(running=True, entry_id=entry_id, run_id=run_id, step="Starting", error="", mode="send", file="", files=[], prefix="")
         global _listener
         _listener = on_log
     threading.Thread(
@@ -242,7 +243,7 @@ def start_signed(entry_id: str, monthly: Path, run_id: str = "", resource_name: 
     with _lock:
         if _job["running"]:
             raise ValueError("Ersal is already in use. Wait for it to finish.")
-        _job.update(running=True, entry_id=entry_id, run_id=run_id, step="Starting", error="", mode="signed", file="")
+        _job.update(running=True, entry_id=entry_id, run_id=run_id, step="Starting", error="", mode="signed", file="", files=[], prefix="")
         global _listener
         _listener = on_log
     threading.Thread(
@@ -251,6 +252,90 @@ def start_signed(entry_id: str, monthly: Path, run_id: str = "", resource_name: 
         args=(monthly, settings, resource_name),
         daemon=True,
     ).start()
+
+
+def start_signed_many(items: list[tuple[Path, str]], run_id: str = "", on_log=None) -> None:
+    """Download every signed CRA in one run, using a single Ersal session."""
+    if not items:
+        raise ValueError("This run has no successful export")
+    settings = _load()
+    if not settings.get("username") or not settings.get("password"):
+        raise ValueError("Add the Ersal username and password in Settings first")
+    with _lock:
+        if _job["running"]:
+            raise ValueError("Ersal is already in use. Wait for it to finish.")
+        _job.update(running=True, entry_id="", run_id=run_id, step="Starting", error="", mode="signed-all", file="", files=[], prefix="")
+        global _listener
+        _listener = on_log
+    threading.Thread(
+        target=_run_signed_many,
+        name="signed-cra-all",
+        args=(items, settings),
+        daemon=True,
+    ).start()
+
+
+def _run_signed_many(items: list[tuple[Path, str]], settings: dict) -> None:
+    global _listener
+    driver = None
+    saved: list[str] = []
+    skipped: list[str] = []
+    failed: list[str] = []
+    inbox = DATA / "signed-tmp"
+    total = len(items)
+    try:
+        inbox.mkdir(parents=True, exist_ok=True)
+        for old in inbox.iterdir():
+            if old.is_file():
+                old.unlink()
+        driver = _chrome(inbox)
+        _step("Signing in")
+        _login(driver, settings.get("username") or "", settings.get("password") or "")
+        for index, (monthly, resource_name) in enumerate(items, start=1):
+            who = resource_name or monthly.stem
+            with _lock:
+                _job["prefix"] = f"{index}/{total} · {who}"
+            _emit(f"Signed CRA · {who} · Starting")
+            try:
+                path = fetch_signed(
+                    driver,
+                    monthly,
+                    inbox,
+                    username=settings.get("username") or "",
+                    password=settings.get("password") or "",
+                    sign_in=False,
+                )
+                saved.append(path)
+                _emit(f"Signed CRA · {who} · Downloaded", "ok")
+            except Exception as exc:
+                message = _readable(exc)
+                if message == NOT_SIGNED or message.startswith(NOT_SIGNED):
+                    skipped.append(who)
+                    _emit(f"Signed CRA · {who} · {NOT_SIGNED}", "error")
+                    continue
+                failed.append(f"{who}: {message}")
+                _emit(f"Signed CRA · {who} · {message}", "error")
+                if driver is not None:
+                    _snap(driver)
+    except Exception as exc:
+        traceback.print_exc()
+        failed.append(_readable(exc))
+        if driver is not None:
+            _snap(driver)
+    finally:
+        if driver is not None:
+            try:
+                driver.quit()
+            except Exception:
+                pass
+        notes = []
+        if skipped:
+            notes.append(f"{NOT_SIGNED} {', '.join(skipped)}")
+        notes.extend(failed)
+        error = " ".join(notes)
+        with _lock:
+            _listener = None
+            _job.update(running=False, run_id="", step="", error=error, file="", files=saved, prefix="")
 
 
 def _run_signed(monthly: Path, settings: dict, resource_name: str) -> None:
@@ -294,10 +379,11 @@ def _run_signed(monthly: Path, settings: dict, resource_name: str) -> None:
             _job.update(running=False, run_id="", step="", error=error, file=saved)
 
 
-def fetch_signed(driver: webdriver.Chrome, monthly: Path, inbox: Path, username: str, password: str) -> str:
+def fetch_signed(driver: webdriver.Chrome, monthly: Path, inbox: Path, username: str, password: str, sign_in: bool = True) -> str:
     """Return the signed PDF path relative to the downloads folder."""
-    _step("Signing in")
-    _login(driver, username, password)
+    if sign_in:
+        _step("Signing in")
+        _login(driver, username, password)
     _step("Looking up the request")
     _find_signed_row(driver, monthly.name)
     _step("Opening the request")
@@ -1023,9 +1109,12 @@ def _emit(text: str, level: str = "step") -> None:
 
 
 def _step(text: str) -> None:
-    print(f"eparapheur: {text}", flush=True)
-    _remember(text)
-    _notify(text, "step")
+    with _lock:
+        prefix = _job.get("prefix") or ""
+    shown = f"{prefix} · {text}" if prefix else text
+    print(f"eparapheur: {shown}", flush=True)
+    _remember(shown)
+    _notify(shown, "step")
 
 
 def _remember(text: str) -> None:

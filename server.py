@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, urlparse
 
 from pypdf import PdfReader
 
-from eparapheur import billable_days, form_settings, save_form, start as start_eparapheur, start_signed, status as epar_status
+from eparapheur import billable_days, form_settings, save_form, start as start_eparapheur, start_signed, start_signed_many, status as epar_status
 from paths import HAND_FONT, INDEX, LOGS, SIGNIN_PAGE
 from signature import remove_signature, save_signature, signature_status, SIGNATURE
 
@@ -391,6 +391,35 @@ def _queue_signed(entry_id: str) -> None:
     )
 
 
+def _monthly_pdf(entry: dict) -> Path | None:
+    for raw in entry.get("files") or []:
+        target = _download_target(raw)
+        if target is None or target.suffix.casefold() != ".pdf" or "_hebdo" in target.name:
+            continue
+        return target
+    return None
+
+
+def _queue_signed_run(run_id: str) -> None:
+    """Download the signed CRA of every successful export in this run."""
+    run_id = run_id.strip()
+    if not run_id:
+        raise ValueError("Choose a run")
+    items = []
+    for entry in history():
+        if str(entry.get("run_id") or "") != run_id or entry.get("status") != "ok":
+            continue
+        monthly = _monthly_pdf(entry)
+        if monthly is None:
+            continue
+        items.append((monthly, str(entry.get("resource_name") or "")))
+    start_signed_many(
+        items,
+        run_id=run_id,
+        on_log=_signed_logger(run_id, "this run"),
+    )
+
+
 def _signed_logger(run_id: str, resource_name: str):
     path = _run_log(run_id)
     who = resource_name or "this export"
@@ -642,6 +671,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/eparapheur/signed":
                 _queue_signed(str(payload.get("id", "")))
+                self._send(202, "application/json", json.dumps(epar_status()).encode())
+                return
+            if path == "/api/eparapheur/signed-run":
+                _queue_signed_run(str(payload.get("run", "")))
                 self._send(202, "application/json", json.dumps(epar_status()).encode())
                 return
             if path == "/api/resources":

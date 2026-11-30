@@ -1214,7 +1214,18 @@
       }
       const job = data.eparapheur || {};
       if (ui.eparJob && ui.eparJob.running && !job.running) {
-        if ((ui.eparJob.mode || job.mode) === "signed") {
+        const mode = ui.eparJob.mode || job.mode;
+        if (mode === "signed-all") {
+          const files = job.files || [];
+          if (files.length) {
+            toast(files.length > 1 ? `${files.length} signed CRAs downloaded` : "Signed CRA downloaded");
+            const query = new URLSearchParams({ name: "CRA_signed" });
+            files.forEach((path) => query.append("path", path));
+            downloadZip(`/download/zip?${query}`).catch((error) => toast(error.message, "error"));
+          }
+          if (job.error) toast(job.error, "error");
+          else if (!files.length) toast("No signed CRA in this run", "error");
+        } else if (mode === "signed") {
           if (job.error) toast(job.error, "error");
           else toast("Signed CRA downloaded");
           if (!job.error && job.file) {
@@ -1815,6 +1826,11 @@
       const withFiles = run.items.filter((i) => (i.entry.files || []).length);
       const zip = withFiles.length
         ? `<a class="btn btn-secondary btn-sm" href="${esc(zipUrl(run, withFiles))}" data-zip download>${ICON.download}Download all</a>` : "";
+      const signedItems = run.items.filter((item) => item.state === "ok" && (item.entry.files || []).some((file) => !isWeekly(file.path)));
+      const signedJob = ui.data.eparapheur || {};
+      const signedBusy = Boolean(signedJob.running && signedJob.mode === "signed-all" && signedJob.run_id === run.id);
+      const signedAll = signedItems.length
+        ? `<button class="btn btn-secondary btn-sm" type="button" data-signed-run="${esc(run.id)}" title="Download every signed CRA in this run"${signedJob.running ? " disabled" : ""}>${esc(signedBusy ? (signedJob.step || "All signed CRA") : "All signed CRA")}</button>` : "";
       const eparLive = Boolean(ui.data.eparapheur?.running && ui.data.eparapheur.run_id === run.id);
       const logs = (ui.data.logged_runs || []).includes(run.id)
         ? `<button class="btn btn-ghost btn-sm" type="button" data-open-logs data-logs-run="${esc(run.id)}" aria-label="Logs for run ${esc(run.id)}">${ICON.logs}Logs${eparLive ? '<span class="live-dot" aria-hidden="true"></span>' : ""}</button>` : "";
@@ -1822,7 +1838,7 @@
         <div class="run-head">
           <div class="run-title">${runIdButton(run.id)}${pill}${run.month ? `<span class="tag">${esc(run.month)}</span>` : ""}</div>
           <span class="run-meta">${esc(when(run.startedAt))}${took ? ` · ${esc(took)}` : ""}</span>
-          ${zip || retryAll || logs ? `<div class="run-actions">${logs}${retryAll}${zip}</div>` : ""}
+          ${zip || signedAll || retryAll || logs ? `<div class="run-actions">${logs}${retryAll}${signedAll}${zip}</div>` : ""}
         </div>
         <ul class="run-res" aria-label="Resources in this run">${run.rows.map((item) => resultRow(item, run)).join("")}</ul>
       </li>`;
@@ -1910,6 +1926,12 @@
       if (signed) {
         if (signed.disabled) return;
         post("/api/eparapheur/signed", { id: signed.dataset.signed }).then(() => refresh()).catch((error) => toast(error.message, "error"));
+        return;
+      }
+      const signedRun = event.target.closest("[data-signed-run]");
+      if (signedRun) {
+        if (signedRun.disabled) return;
+        post("/api/eparapheur/signed-run", { run: signedRun.dataset.signedRun }).then(() => refresh()).catch((error) => toast(error.message, "error"));
         return;
       }
       const one = event.target.closest("[data-retry-one]");
