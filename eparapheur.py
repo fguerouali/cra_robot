@@ -203,8 +203,12 @@ def status() -> dict:
     return job
 
 
-def start(entry_id: str, monthly: Path, weekly: Path, month_value: str, days: str, run_id: str = "", resource_name: str = "", on_log=None) -> None:
-    """Start the send on a background thread. Raises ValueError when it cannot start."""
+def start(entry_id: str, monthly: Path, weekly: Path, month_value: str, days: str, run_id: str = "", resource_name: str = "", on_log=None, resend: bool = False) -> None:
+    """Start the send on a background thread. Raises ValueError when it cannot start.
+
+    An export that was already sent is refused unless `resend` is set, which
+    creates a second request on Ersal.
+    """
     if not re.fullmatch(r"(0[1-9]|1[0-2])/\d{4}", month_value or ""):
         raise ValueError("This export has no month")
     if not days:
@@ -219,7 +223,7 @@ def start(entry_id: str, monthly: Path, weekly: Path, month_value: str, days: st
         missing.append("the next approver")
     if missing:
         raise ValueError("Add " + " and ".join(missing) + " in Settings first")
-    if entry_id in (settings.get("sent") or {}):
+    if not resend and entry_id in (settings.get("sent") or {}):
         raise ValueError("This export was already sent to Eparapheur")
     with _lock:
         if _job["running"]:

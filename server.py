@@ -328,8 +328,11 @@ def _start_batch(month_value: str, only: list[str] | None = None, retry_of: str 
     return True
 
 
-def _queue_eparapheur(entry_id: str) -> None:
-    """Send this successful export's two PDFs to Ersal. The browser opens on this computer."""
+def _queue_eparapheur(entry_id: str, resend: bool = False) -> None:
+    """Send this successful export's two PDFs to Ersal. The browser opens on this computer.
+
+    `resend` sends an export that was already sent, as a new request.
+    """
     entry_id = entry_id.strip()
     if not entry_id:
         raise ValueError("Choose an export")
@@ -360,6 +363,7 @@ def _queue_eparapheur(entry_id: str) -> None:
         run_id=run_id,
         resource_name=resource_name,
         on_log=_epar_logger(run_id, resource_name),
+        resend=resend,
     )
 
 
@@ -676,7 +680,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, "application/json", json.dumps(_settings()).encode())
                 return
             if path == "/api/eparapheur":
-                _queue_eparapheur(str(payload.get("id", "")))
+                _queue_eparapheur(str(payload.get("id", "")), resend=payload.get("resend") is True)
                 self._send(202, "application/json", json.dumps(epar_status()).encode())
                 return
             if path == "/api/eparapheur/signed":

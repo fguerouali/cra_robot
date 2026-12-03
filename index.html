@@ -1007,6 +1007,8 @@
       seen: {},
       eparJob: null,
       eparDirty: false,
+      eparResend: null,
+      eparResendTimer: null,
     };
 
     /* ---------- Formatting ---------- */
@@ -1773,7 +1775,7 @@
       const live = ui.data.current_run;
       const key = JSON.stringify([history.map((e) => [e.id || e.started_at, e.status, e.finished_at, (e.files || []).length]), running(), live?.run_id, live?.index,
         resources().map((r) => r.name), ui.filter, ui.status, ui.historyLimit, ui.data.logged_runs, runBlocked(),
-        epar.running, epar.entry_id, epar.step, epar.mode, epar.sent]);
+        epar.running, epar.entry_id, epar.step, epar.mode, epar.sent, ui.eparResend]);
       if (ui.keys.activity === key) return;
       ui.keys.activity = key;
 
@@ -1899,9 +1901,21 @@
       const job = ui.data.eparapheur || {};
       const sent = (job.sent || []).includes(item.entry.id);
       const busy = Boolean(job.running && job.mode !== "signed" && job.entry_id === item.entry.id);
-      const label = busy ? (job.step || "Sending") : sent ? "Sent" : "Eparapheur";
-      const title = sent ? "Already sent to Eparapheur" : "Send the monthly and weekly PDFs to Eparapheur";
-      return `<button class="btn btn-secondary btn-xs" type="button" data-epar="${esc(item.entry.id)}" title="${esc(title)}"${busy || sent || job.running ? " disabled" : ""}>${esc(label)}</button>`;
+      const asking = sent && !job.running && ui.eparResend === item.entry.id;
+      const label = busy ? (job.step || "Sending") : asking ? "Send again?" : sent ? "Resend" : "Eparapheur";
+      const title = asking
+        ? "Click again to create a second request on Eparapheur"
+        : sent
+          ? "Already sent. Send the monthly and weekly PDFs again as a new request"
+          : "Send the monthly and weekly PDFs to Eparapheur";
+      return `<button class="btn ${asking ? "btn-danger" : "btn-secondary"} btn-xs" type="button" data-epar="${esc(item.entry.id)}"${sent ? " data-epar-sent" : ""} title="${esc(title)}"${job.running ? " disabled" : ""}>${esc(label)}</button>`;
+    }
+
+    function askResend(id) {
+      clearTimeout(ui.eparResendTimer);
+      ui.eparResend = id;
+      ui.eparResendTimer = id ? setTimeout(() => askResend(null), 5000) : null;
+      renderActivity();
     }
 
     function signedButton(item) {
@@ -1919,7 +1933,14 @@
       const epar = event.target.closest("[data-epar]");
       if (epar) {
         if (epar.disabled) return;
-        post("/api/eparapheur", { id: epar.dataset.epar }).then(() => refresh()).catch((error) => toast(error.message, "error"));
+        const id = epar.dataset.epar;
+        const resend = epar.hasAttribute("data-epar-sent");
+        if (resend && ui.eparResend !== id) {
+          askResend(id);
+          return;
+        }
+        if (resend) askResend(null);
+        post("/api/eparapheur", { id, resend }).then(() => refresh()).catch((error) => toast(error.message, "error"));
         return;
       }
       const signed = event.target.closest("[data-signed]");
