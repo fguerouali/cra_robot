@@ -736,7 +736,10 @@ const shown = (el) => {
 };
 const clean = (value) => norm(value).replace(/^[+\\u2212\\u2013-]\\s*/, "");
 const signOf = (el) => {
-  const cls = norm(String((el.className && el.className.baseVal) || el.className || ""));
+  const holder = el.closest("[aria-expanded]");
+  if (holder && holder.closest("visual-modern")) return holder.getAttribute("aria-expanded") === "true" ? "minus" : "plus";
+  // "expandCollapseButton" is on the icon in both states, so it says nothing about which one.
+  const cls = norm(String((el.className && el.className.baseVal) || el.className || "")).replace(/expandcollapsebutton/g, "");
   if (/minus|contract|chevrondown|chevron-down|caretdown|caret-down/.test(cls)) return "minus";
   if (/plus|chevronright|chevron-right|caretright|caret-right|expand/.test(cls)) return "plus";
   const mark = clean(el.textContent || "");
@@ -745,7 +748,10 @@ const signOf = (el) => {
   return "";
 };
 
-const visuals = [...document.querySelectorAll("visual-modern")];
+// The name is also in the summary card at the top of the weekly page; only the matrix has the plus.
+const isMatrix = (visual) => !!visual.querySelector(".pivotTable, .tableEx, [role='grid'], .expandCollapseButton");
+const visuals = [...document.querySelectorAll("visual-modern")]
+  .sort((a, b) => Number(isMatrix(b)) - Number(isMatrix(a)));
 for (const visual of visuals) {
   if (!clean(visual.innerText || "").includes(target)) continue;
   const icons = [...visual.querySelectorAll("i")].filter((el) => {
@@ -776,8 +782,9 @@ for (const visual of visuals) {
     if (rows.length >= 2) break;
   }
   const icon = rows[level - 1];
-  if (!icon) return ["none", null];
-  const sign = signOf(icon) || (level === 1 ? "plus" : "plus");
+  if (!icon) continue;
+  const sign = signOf(icon) || (isMatrix(visual) ? "plus" : "");
+  if (!sign) continue;
   return [sign, icon];
 }
 return ["none", null];
