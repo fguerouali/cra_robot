@@ -21,6 +21,7 @@ from selenium.common.exceptions import (
     TimeoutException,
     WebDriverException,
 )
+from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.remote.webdriver import WebDriver
@@ -651,29 +652,46 @@ def _week_values(driver: WebDriver) -> list[str]:
 
 
 def _expand_weekly_activities(driver: WebDriver, week: str, resource_name: str) -> None:
-    """Open one level of the weekly matrix: the plus beside the resource name, for this week."""
+    """Open one level of the weekly matrix: the plus beside the resource name, for this week.
+
+    The matrix keeps the row open from one week to the next. The icon beside the
+    name is then a minus, and clicking it would close the activities. The row is
+    opened only while it is closed.
+    """
     say(f"Expanding the activities for week {week}")
-    deadline = time.monotonic() + 20
-    clicked = False
+    deadline = time.monotonic() + 25
+    clicks = 0
+    opened_at = 0.0
     try:
         while time.monotonic() < deadline:
-            button = _plus_beside_name(driver, resource_name)
-            if button is None:
+            state, button = _name_row(driver, resource_name)
+            if state == "open" or (opened_at and _activities_visible(driver, resource_name)):
+                return
+            if button is None or state != "closed" or clicks >= 3 or time.monotonic() - opened_at < 3:
                 time.sleep(0.4)
                 continue
-            if not clicked:
-                try:
-                    driver.execute_script("arguments[0].scrollIntoView({block:'center', inline:'nearest'})", button)
-                except WebDriverException:
-                    pass
-                _js_click(driver, button, "the plus next to the name")
-                clicked = True
-            if _activities_visible(driver, resource_name):
-                return
-            time.sleep(0.4)
+            try:
+                driver.execute_script("arguments[0].scrollIntoView({block:'center', inline:'nearest'})", button)
+            except WebDriverException:
+                pass
+            _press(driver, button)
+            clicks += 1
+            opened_at = time.monotonic()
+            time.sleep(0.8)
         raise RuntimeError(f"Could not expand the activities for week {week}. The plus next to the name did not open.")
     finally:
         driver.switch_to.default_content()
+
+
+def _press(driver: WebDriver, button: WebElement) -> None:
+    """A real mouse click. The matrix ignores a scripted click. A redrawn button is found again next time."""
+    try:
+        ActionChains(driver).move_to_element(button).pause(0.1).click().perform()
+    except WebDriverException:
+        try:
+            driver.execute_script("arguments[0].click()", button)
+        except WebDriverException:
+            pass
 
 
 _PLUS_JS = """
@@ -704,7 +722,7 @@ for (let depth = 0; depth < 5 && node; depth += 1) {
   node = node.parentElement;
 }
 const icons = pool.filter((el) => {
-  if (!shown(el) || el === label || label.contains(el)) return false;
+  if (!shown(el) || el === label || el.contains(label)) return false;
   const box = el.getBoundingClientRect();
   if (box.width < 8 || box.height < 8 || box.width > 36 || box.height > 36) return false;
   if (box.right > nameBox.left + 6) return false;
@@ -713,8 +731,30 @@ const icons = pool.filter((el) => {
   return Math.abs(mid - nameMid) <= 14;
 });
 icons.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
-if (!icons.length) return null;
-return icons[0].closest("button, [role='button']") || icons[0];
+if (!icons.length) return ["missing", null];
+const icon = icons[0].closest("button, [role='button']") || icons[0];
+const hint = [icon, ...icon.querySelectorAll("*")].map((el) => [
+  el.getAttribute("aria-label"), el.getAttribute("title"), el.getAttribute("aria-expanded"),
+  typeof el.className === "string" ? el.className : (el.className && el.className.baseVal) || "",
+  el.children.length ? "" : el.textContent,
+].join(" ")).join(" ");
+const folded = norm(hint);
+const opened = icon.getAttribute("aria-expanded") === "true"
+  || /collapse|reduire|chevron.?down|caretdown|minus|glyph-mini-contract/.test(folded);
+const closed = icon.getAttribute("aria-expanded") === "false"
+  || /expand|developper|chevron.?right|caretright|plus|glyph-mini-expand/.test(folded);
+let state = opened && !closed ? "open" : closed && !opened ? "closed" : "";
+if (!state) {
+  const top = label.getBoundingClientRect().bottom;
+  const below = [...document.querySelectorAll("div, span, td")].some((el) => {
+    const text = own(el) || (el.children.length ? "" : norm(el.textContent));
+    if (!text || text === target || text === "total" || !shown(el)) return false;
+    const box = el.getBoundingClientRect();
+    return box.top >= top - 2 && box.top < top + 90;
+  });
+  state = below ? "open" : "closed";
+}
+return [state, icon];
 """
 
 _OPEN_JS = """
@@ -748,9 +788,39 @@ return false;
 """
 
 
-def _plus_beside_name(driver: WebDriver, resource_name: str):
+def _name_row(driver: WebDriver, resource_name: str) -> tuple[str, WebElement | None]:
+    """Whether the name row is open, closed, or absent, and the icon beside the name."""
     driver.switch_to.default_content()
-    return _plus_here(driver, resource_name, 0)
+    return _name_row_here(driver, resource_name, 0)
+
+
+def _name_row_here(driver: WebDriver, resource_name: str, depth: int) -> tuple[str, WebElement | None]:
+    try:
+        found = driver.execute_script(_PLUS_JS, resource_name)
+    except WebDriverException:
+        found = None
+    if found:
+        return str(found[0]), found[1]
+    if depth >= 4:
+        return "missing", None
+    for frame in driver.find_elements(By.CSS_SELECTOR, "iframe"):
+        try:
+            driver.switch_to.frame(frame)
+        except WebDriverException:
+            continue
+        state, button = _name_row_here(driver, resource_name, depth + 1)
+        if state != "missing":
+            return state, button
+        try:
+            driver.switch_to.parent_frame()
+        except WebDriverException:
+            driver.switch_to.default_content()
+            return "missing", None
+    return "missing", None
+
+
+def _plus_beside_name(driver: WebDriver, resource_name: str):
+    return _name_row(driver, resource_name)[1]
 
 
 def _plus_here(driver: WebDriver, resource_name: str, depth: int):
@@ -758,8 +828,8 @@ def _plus_here(driver: WebDriver, resource_name: str, depth: int):
         found = driver.execute_script(_PLUS_JS, resource_name)
     except WebDriverException:
         found = None
-    if found is not None:
-        return found
+    if found and found[1] is not None:
+        return found[1]
     if depth >= 4:
         return None
     frames = driver.find_elements(By.CSS_SELECTOR, "iframe")
