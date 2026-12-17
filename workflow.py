@@ -652,72 +652,129 @@ def _week_values(driver: WebDriver) -> list[str]:
 
 
 def _expand_weekly_activities(driver: WebDriver, week: str, resource_name: str) -> None:
-    """Open the resource row one level, so the weekly PDF shows the project.
+    """Open the resource row one level in the weekly matrix so its projects show.
 
-    A minus, or a project already visible under the name, means the row is open
-    and must not be clicked again.
+    The resource name also appears in the top summary card on the weekly page, so
+    the search stays strictly inside the matrix visual (.pivotTable / .tableEx).
+    A minus (or project rows already visible beneath the name) means the row is
+    already open and must not be clicked.
     """
     say(f"Expanding the activities for week {week}")
+    time.sleep(0.8)
     deadline = time.monotonic() + 25
-    clicks = 0
+    attempt = 0
     clicked_at = 0.0
+    last_info = ""
     try:
         while time.monotonic() < deadline:
-            kind, button, origin = _name_row(driver, resource_name)
+            kind, button, cell, origin, info = _name_row(driver, resource_name)
+            if info:
+                last_info = info
             if kind == "minus":
+                debug(f"Week {week}: matrix row open ({last_info})")
                 return
-            if kind != "plus" or button is None or clicks >= 4 or time.monotonic() - clicked_at < 1.5:
+            if kind != "plus" or button is None or attempt >= 4 or time.monotonic() - clicked_at < 1.8:
                 time.sleep(0.4)
                 continue
-            _press(driver, button, origin)
-            clicks += 1
+            debug(f"Week {week}: clicking matrix plus (try {attempt + 1}: {last_info})")
+            _press_matrix_plus(driver, button, cell, origin, attempt)
+            attempt += 1
             clicked_at = time.monotonic()
             time.sleep(1.0)
-            if clicks == 1 and _name_row(driver, resource_name)[0] == "plus":
-                _press_expand_level(driver)
-        kind, _, _ = _name_row(driver, resource_name)
+        kind, _, _, _, info = _name_row(driver, resource_name)
+        if info:
+            last_info = info
         if kind == "minus":
             return
+        debug(f"Week {week}: matrix expand failed ({last_info})")
         raise RuntimeError(f"Could not expand the activities for week {week}. The plus next to the name did not open.")
     finally:
         driver.switch_to.default_content()
 
 
-def _press(driver: WebDriver, button: WebElement, origin: tuple[float, float]) -> None:
-    """Click the matrix plus. A scripted click is ignored, so the pointer goes through Chrome itself."""
+def _press_matrix_plus(
+    driver: WebDriver,
+    button: WebElement,
+    cell: WebElement | None,
+    origin: tuple[float, float],
+    attempt: int,
+) -> None:
+    """Click the matrix .expandCollapseButton using progressively stronger methods."""
     try:
         driver.execute_script("arguments[0].scrollIntoView({block:'center', inline:'center'})", button)
     except WebDriverException:
         pass
-    try:
-        left, top, width, height = driver.execute_script(
-            "const r = arguments[0].getBoundingClientRect(); return [r.left, r.top, r.width, r.height];",
-            button,
-        )
-    except WebDriverException:
-        return
-    x = origin[0] + float(left) + (12 if float(width) > 70 else float(width) / 2)
-    y = origin[1] + float(top) + float(height) / 2
-    for event_type, buttons, count in (("mouseMoved", 0, 0), ("mousePressed", 1, 1), ("mouseReleased", 0, 1)):
+    if attempt == 0:
         try:
-            driver.execute_cdp_cmd(
-                "Input.dispatchMouseEvent",
-                {"type": event_type, "x": x, "y": y, "button": "left", "buttons": buttons, "clickCount": count},
-            )
-        except WebDriverException:
+            ActionChains(driver).move_to_element(button).pause(0.1).click().perform()
             return
+        except WebDriverException:
+            pass
+    if attempt <= 1:
+        try:
+            left, top, width, height = driver.execute_script(
+                "const r = arguments[0].getBoundingClientRect(); return [r.left, r.top, r.width, r.height];",
+                button,
+            )
+            x = origin[0] + float(left) + float(width) / 2
+            y = origin[1] + float(top) + float(height) / 2
+            for event_type, buttons, count in (("mouseMoved", 0, 0), ("mousePressed", 1, 1), ("mouseReleased", 0, 1)):
+                driver.execute_cdp_cmd(
+                    "Input.dispatchMouseEvent",
+                    {"type": event_type, "x": x, "y": y, "button": "left", "buttons": buttons, "clickCount": count},
+                )
+            return
+        except WebDriverException:
+            pass
+    if attempt == 2:
+        try:
+            button.click()
+            return
+        except WebDriverException:
+            try:
+                driver.execute_script("arguments[0].click()", button)
+                return
+            except WebDriverException:
+                pass
+    if cell is not None:
+        _expand_via_context_menu(driver, cell)
 
 
-def _press_expand_level(driver: WebDriver) -> None:
-    """Use the matrix command that opens every visible row by one level."""
-    driver.switch_to.default_content()
-    button = _expand_level_button(driver, 0)
-    if button is None:
-        return
+def _expand_via_context_menu(driver: WebDriver, cell: WebElement) -> None:
+    """Right-click the resource row in the matrix and choose Expand -> Selection."""
     try:
-        button.click()
+        ActionChains(driver).move_to_element(cell).pause(0.1).context_click(cell).perform()
+        time.sleep(0.5)
+        if not _click_menu_item(driver, ("expand", "developper")):
+            return
+        time.sleep(0.4)
+        _click_menu_item(driver, ("selection",))
     except WebDriverException:
         pass
+
+
+def _click_menu_item(driver: WebDriver, labels: tuple[str, ...]) -> bool:
+    script = """
+    const wanted = arguments[0];
+    const norm = (v) => (v || "").normalize("NFD").replace(/[\\u0300-\\u036f]/g, "").replace(/\\s+/g, " ").trim().toLowerCase();
+    for (const el of document.querySelectorAll("[role='menuitem'], .menuItem, .contextMenuItem, button, div[title]")) {
+      const box = el.getBoundingClientRect();
+      if (box.width < 10 || box.height < 10) continue;
+      const text = norm(el.getAttribute("title") || el.getAttribute("aria-label") || el.textContent);
+      if (wanted.includes(text)) { el.click(); return true; }
+    }
+    return false;
+    """
+    try:
+        if driver.execute_script(script, list(labels)):
+            return True
+    except WebDriverException:
+        pass
+    try:
+        driver.switch_to.default_content()
+        return bool(driver.execute_script(script, list(labels)))
+    except WebDriverException:
+        return False
 
 
 _PLUS_JS = """
@@ -730,107 +787,108 @@ const shown = (el) => {
   if (!el || el.closest(".filterPaneModern, .slicerContainer, nav")) return false;
   const box = el.getBoundingClientRect();
   const style = getComputedStyle(el);
-  return box.width > 4 && box.height > 4 && style.visibility !== "hidden" && style.display !== "none";
+  return box.width > 2 && box.height > 2 && style.visibility !== "hidden" && style.display !== "none";
 };
-const own = (el) => norm([...el.childNodes].filter((node) => node.nodeType === 3).map((node) => node.textContent).join(" "));
-const textOf = (el) => (own(el) || (el.children.length ? "" : norm(el.textContent))).replace(/^[+\\u2212\\u2013-]\\s*/, "");
-function* nodes(root) {
+const clean = (value) => norm(value).replace(/^[+\\u2212\\u2013-]\\s*/, "");
+
+function* roots(root) {
+  yield root;
   const all = root.querySelectorAll ? root.querySelectorAll("*") : [];
   for (const el of all) {
-    yield el;
-    if (el.shadowRoot) yield* nodes(el.shadowRoot);
+    if (el.shadowRoot) yield* roots(el.shadowRoot);
   }
 }
-const parentOf = (el) => el.parentElement || (el.getRootNode && el.getRootNode().host) || null;
-let label = null;
-for (const el of nodes(document)) {
-  if (textOf(el) !== target || !shown(el)) continue;
-  if (!label || el.getBoundingClientRect().width < label.getBoundingClientRect().width) label = el;
-}
-if (!label) return null;
-const nameBox = label.getBoundingClientRect();
-const projectOpen = [...nodes(document)].some((el) => {
-  const text = own(el);
-  if (!text || text === target || text === "total" || text === "ressource" || /^[\\d.,]+$/.test(text) || !shown(el)) return false;
-  const box = el.getBoundingClientRect();
-  return box.top >= nameBox.bottom - 2 && box.top < nameBox.bottom + 48 && box.left < nameBox.right + 40 && box.left > nameBox.left - 40;
-});
-if (projectOpen) return ["minus", label];
-const nameMid = nameBox.top + nameBox.height / 2;
-const scope = [];
-let node = label;
-for (let depth = 0; depth < 8 && node; depth += 1) {
-  scope.push(node);
-  if (node.querySelectorAll) scope.push(...node.querySelectorAll("*"));
-  node = parentOf(node);
-}
-const cls = (el) => String((el.className && el.className.baseVal) || el.className || "");
-const candidates = scope.filter((el) => {
-  if (el === label || !shown(el)) return false;
-  const box = el.getBoundingClientRect();
-  const mid = box.top + box.height / 2;
-  if (box.width > 48 || box.height > 48) return false;
-  if (Math.abs(mid - nameMid) > 18 || box.left + box.width / 2 > nameBox.left + 8) return false;
-  const mark = norm(cls(el) + " " + (el.getAttribute("aria-label") || "") + " " + (el.getAttribute("title") || ""));
-  return Boolean(el.getAttribute("aria-expanded") || el.getAttribute("role") === "button" || /plus|minus|chevron|expand|develop|reduire|collapse/.test(mark));
-});
-candidates.sort((a, b) => (a.getBoundingClientRect().width * a.getBoundingClientRect().height) - (b.getBoundingClientRect().width * b.getBoundingClientRect().height));
-const button = candidates[0] || label;
-const mark = norm(cls(button) + " " + (button.getAttribute("aria-label") || "") + " " + (button.getAttribute("title") || ""));
-const expanded = button.getAttribute("aria-expanded") || "";
-const aria = norm((button.getAttribute("aria-label") || "") + " " + (button.getAttribute("title") || ""));
-if (expanded === "true" || /explore-content-minus|content-single-minus|chevrondown/.test(mark) || /^reduire|^collapse/.test(aria)) return ["minus", button];
-return ["plus", button];
-"""
 
-_OPEN_JS = """
-const wanted = arguments[0];
-const norm = (value) => (value || "")
-  .normalize("NFD").replace(/[\\u0300-\\u036f]/g, "")
-  .replace(/\\s+/g, " ").trim().toLowerCase();
-const target = norm(wanted);
-const shown = (el) => {
-  if (!el || el.closest(".filterPaneModern, .slicerContainer, nav")) return false;
-  const box = el.getBoundingClientRect();
-  const style = getComputedStyle(el);
-  return box.width > 4 && box.height > 4 && style.visibility !== "hidden" && style.display !== "none";
-};
-const own = (el) => norm([...el.childNodes].filter((node) => node.nodeType === 3).map((node) => node.textContent).join(" "));
-let label = null;
-for (const el of document.querySelectorAll("div, span, td")) {
-  const text = own(el) || (el.children.length ? "" : norm(el.textContent));
-  if (text !== target || !shown(el)) continue;
-  if (!label || el.getBoundingClientRect().width < label.getBoundingClientRect().width) label = el;
+function queryAll(selector) {
+  const found = [];
+  for (const root of roots(document)) found.push(...root.querySelectorAll(selector));
+  return found;
 }
-if (!label) return false;
-const top = label.getBoundingClientRect().bottom;
-for (const el of document.querySelectorAll("div, span, td")) {
-  const text = own(el);
-  if (!text || text === target || text === "total" || /^[\\d.,]+$/.test(text) || !shown(el)) continue;
-  const box = el.getBoundingClientRect();
-  if (box.top >= top - 2 && box.top < top + 80 && box.left >= label.getBoundingClientRect().left - 30) return true;
+
+const matrices = [
+  ...queryAll(".pivotTable, .tableEx"),
+  ...queryAll("[role='grid']"),
+].filter((el, index, list) => shown(el) && list.indexOf(el) === index);
+
+for (const matrix of matrices) {
+  const cells = [...matrix.querySelectorAll(
+    ".expandableCell, .rowHeaders [role='rowheader'], .rowHeaders [role='gridcell'], .rowHeaders .pivotTableCellWrap, [role='rowheader']"
+  )].filter(shown);
+  let nameCell = null;
+  for (const cell of cells) {
+    const content = cell.querySelector(".expandableContent") || cell;
+    if (clean(content.textContent) === target) {
+      nameCell = cell.closest(".expandableCell") || cell;
+      break;
+    }
+  }
+  if (!nameCell) continue;
+
+  const nameBox = nameCell.getBoundingClientRect();
+  const rowScope = matrix.querySelector(".rowHeaders") || matrix;
+  const projectRows = [...rowScope.querySelectorAll(".expandableContent, .pivotTableCellWrap, [role='rowheader']")]
+    .filter(shown)
+    .filter((el) => {
+      const box = el.getBoundingClientRect();
+      return box.top >= nameBox.bottom - 2 && box.left < nameBox.right + 10;
+    })
+    .map((el) => clean(el.textContent))
+    .filter((t) => t && t !== target && t !== "total" && t !== "ressource" && !/^[0-9.,/\\s-]+$/.test(t));
+
+  const button = nameCell.querySelector(".expandCollapseButton, button, [role='button']")
+    || (nameCell.parentElement && nameCell.parentElement.querySelector(".expandCollapseButton"));
+
+  if (!button) {
+    return [projectRows.length ? "minus" : "none", null, nameCell, `no-btn projects=${projectRows.slice(0, 3).join("|")}`];
+  }
+
+  const cls = [button, ...button.querySelectorAll("*")]
+    .map((el) => String((el.className && el.className.baseVal) || el.className || ""))
+    .join(" ");
+  const aria = [button, ...button.querySelectorAll("*"), nameCell]
+    .map((el) => [el.getAttribute("aria-label"), el.getAttribute("title")].filter(Boolean).join(" "))
+    .join(" ");
+  const expanded = button.getAttribute("aria-expanded")
+    || nameCell.getAttribute("aria-expanded")
+    || (nameCell.closest("[aria-expanded]") && nameCell.closest("[aria-expanded]").getAttribute("aria-expanded"))
+    || "";
+  const foldedCls = norm(cls);
+  const foldedAria = norm(aria);
+  const isMinus = expanded === "true"
+    || /minus|contract|chevrondown|chevron-down|caretdown|caret-down/.test(foldedCls)
+    || /\\breduire\\b|\\bcollapse\\b/.test(foldedAria)
+    || projectRows.length > 0;
+
+  const info = `cls=${cls.trim().slice(0, 90)} aria=${aria.trim().slice(0, 60)} exp=${expanded} projects=${projectRows.slice(0, 3).join("|")}`;
+  return [isMinus ? "minus" : "plus", button, nameCell, info];
 }
-return false;
+return ["none", null, null, `matrices=${matrices.length}`];
 """
 
 
-def _name_row(driver: WebDriver, resource_name: str) -> tuple[str, WebElement | None, tuple[float, float]]:
-    """plus, minus, or none for the icon beside the resource name, and where its frame sits."""
+def _name_row(
+    driver: WebDriver, resource_name: str
+) -> tuple[str, WebElement | None, WebElement | None, tuple[float, float], str]:
+    """plus, minus, or none for the matrix row beside the resource name."""
     driver.switch_to.default_content()
     return _name_row_here(driver, resource_name, 0, (0.0, 0.0))
 
 
 def _name_row_here(
     driver: WebDriver, resource_name: str, depth: int, origin: tuple[float, float]
-) -> tuple[str, WebElement | None, tuple[float, float]]:
+) -> tuple[str, WebElement | None, WebElement | None, tuple[float, float], str]:
+    last_info = ""
     try:
         found = driver.execute_script(_PLUS_JS, resource_name)
     except WebDriverException:
         found = None
     if found:
-        return str(found[0]), found[1], origin
+        state = str(found[0])
+        last_info = str(found[3] or "")
+        if state != "none":
+            return state, found[1], found[2], origin, last_info
     if depth >= 4:
-        return "none", None, origin
+        return "none", None, None, origin, last_info
     for frame in driver.find_elements(By.CSS_SELECTOR, "iframe"):
         try:
             left, top = driver.execute_script(
@@ -840,128 +898,19 @@ def _name_row_here(
             driver.switch_to.frame(frame)
         except WebDriverException:
             continue
-        state, button, point = _name_row_here(
+        state, button, cell, point, info = _name_row_here(
             driver, resource_name, depth + 1, (origin[0] + float(left), origin[1] + float(top))
         )
         if state != "none":
-            return state, button, point
+            return state, button, cell, point, info
+        if info:
+            last_info = info
         try:
             driver.switch_to.parent_frame()
         except WebDriverException:
             driver.switch_to.default_content()
-            return "none", None, origin
-    return "none", None, origin
-
-
-_LEVEL_JS = """
-const norm = (value) => (value || "")
-  .normalize("NFD").replace(/[\\u0300-\\u036f]/g, "")
-  .replace(/\\s+/g, " ").trim().toLowerCase();
-const labels = [
-  "expand all down one level",
-  "developper tout d un niveau",
-  "developper tout d'un niveau",
-  "tout developper d un niveau",
-];
-function* nodes(root) {
-  const all = root.querySelectorAll ? root.querySelectorAll("*") : [];
-  for (const el of all) {
-    yield el;
-    if (el.shadowRoot) yield* nodes(el.shadowRoot);
-  }
-}
-for (const el of nodes(document)) {
-  const text = norm([el.getAttribute("aria-label"), el.getAttribute("title"), el.textContent].filter(Boolean).join(" "));
-  if (!labels.some((label) => text === label || text.startsWith(label))) continue;
-  const box = el.getBoundingClientRect();
-  if (box.width > 2 && box.height > 2) return el;
-}
-return null;
-"""
-
-
-def _expand_level_button(driver: WebDriver, depth: int):
-    try:
-        found = driver.execute_script(_LEVEL_JS)
-    except WebDriverException:
-        found = None
-    if found is not None:
-        return found
-    if depth >= 4:
-        return None
-    for frame in driver.find_elements(By.CSS_SELECTOR, "iframe"):
-        try:
-            driver.switch_to.frame(frame)
-        except WebDriverException:
-            continue
-        found = _expand_level_button(driver, depth + 1)
-        if found is not None:
-            return found
-        try:
-            driver.switch_to.parent_frame()
-        except WebDriverException:
-            driver.switch_to.default_content()
-            return None
-    return None
-
-
-def _plus_beside_name(driver: WebDriver, resource_name: str):
-    return _name_row(driver, resource_name)[1]
-
-
-def _plus_here(driver: WebDriver, resource_name: str, depth: int):
-    try:
-        found = driver.execute_script(_PLUS_JS, resource_name)
-    except WebDriverException:
-        found = None
-    if found and found[1] is not None:
-        return found[1]
-    if depth >= 4:
-        return None
-    frames = driver.find_elements(By.CSS_SELECTOR, "iframe")
-    for frame in frames:
-        try:
-            driver.switch_to.frame(frame)
-        except WebDriverException:
-            continue
-        found = _plus_here(driver, resource_name, depth + 1)
-        if found is not None:
-            return found
-        try:
-            driver.switch_to.parent_frame()
-        except WebDriverException:
-            driver.switch_to.default_content()
-            return None
-    return None
-
-
-def _activities_visible(driver: WebDriver, resource_name: str) -> bool:
-    driver.switch_to.default_content()
-    return _visible_here(driver, resource_name, 0)
-
-
-def _visible_here(driver: WebDriver, resource_name: str, depth: int) -> bool:
-    try:
-        if driver.execute_script(_OPEN_JS, resource_name):
-            return True
-    except WebDriverException:
-        pass
-    if depth >= 4:
-        return False
-    frames = driver.find_elements(By.CSS_SELECTOR, "iframe")
-    for frame in frames:
-        try:
-            driver.switch_to.frame(frame)
-        except WebDriverException:
-            continue
-        if _visible_here(driver, resource_name, depth + 1):
-            return True
-        try:
-            driver.switch_to.parent_frame()
-        except WebDriverException:
-            driver.switch_to.default_content()
-            return False
-    return False
+            return "none", None, None, origin, last_info
+    return "none", None, None, origin, last_info
 
 
 def _select_only_week(driver: WebDriver, week: str) -> None:
