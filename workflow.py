@@ -965,12 +965,94 @@ def _visible_here(driver: WebDriver, resource_name: str, depth: int) -> bool:
 
 
 def _select_only_week(driver: WebDriver, week: str) -> None:
+    """Keep week `week` and clear the others.
+
+    With Sélectionner tout checked, Power BI treats a click as an exclusion, so the
+    slicer becomes "n'est pas 45". Select all has to be cleared before the week is checked.
+    """
+    label = FILTER_LABELS[WEEK_FILTER]
     try:
-        _select_only_filter_value(driver, WEEK_FILTER, week, search=False)
+        _clear_filter(driver, WEEK_FILTER)
+        _drop_select_all(driver, WEEK_FILTER)
+        _check_filter_value(driver, WEEK_FILTER, week)
+        if not _week_is_only(driver, week):
+            _drop_select_all(driver, WEEK_FILTER)
+            _check_filter_value(driver, WEEK_FILTER, week)
+        WebDriverWait(driver, 20).until(lambda d: _week_is_only(d, week))
+    except TimeoutException:
+        raise RuntimeError(f"Could not select only week {week}. The week list excluded it instead.") from None
     except RuntimeError as exc:
         if "not listed" in str(exc).casefold() or "not available" in str(exc).casefold():
             raise RuntimeError(f"Week {week} disappeared from the weekly report during the export. Try again.") from None
         raise
+    debug(f"{label}: selected only '{week}'")
+
+
+def _drop_select_all(driver: WebDriver, filter_name: str) -> None:
+    """Uncheck Sélectionner tout so the next click adds one value instead of removing it."""
+    card = _expand_filter(driver, filter_name)
+    row = _select_all_row(card)
+    if row is None or not _row_checked(row):
+        return
+    driver.execute_script("arguments[0].scrollIntoView({block:'center'});", row)
+    try:
+        _click(row, "Select all")
+    except RuntimeError:
+        _js_click(driver, row, "Select all")
+    WebDriverWait(driver, 10).until(
+        lambda d: not _row_checked(_select_all_row(_filter_card(d, filter_name)))
+    )
+
+
+def _check_filter_value(driver: WebDriver, filter_name: str, value: str) -> None:
+    label = FILTER_LABELS.get(filter_name, filter_name)
+    card = _expand_filter(driver, filter_name)
+    row = _value_row(card, value)
+    if row is None:
+        raise RuntimeError(f"Week {value} is not listed in {label}.")
+    if _row_checked(row):
+        return
+    driver.execute_script("arguments[0].scrollIntoView({block:'center'});", row)
+    try:
+        _click(row, f"{value} in {label}")
+    except RuntimeError:
+        row = _value_row(_filter_card(driver, filter_name), value)
+        if row is None:
+            raise
+        _js_click(driver, row, f"{value} in {label}")
+
+
+def _week_is_only(driver: WebDriver, week: str) -> bool:
+    card = _filter_card(driver, WEEK_FILTER)
+    row = _value_row(card, week)
+    if not _row_checked(row) or _filter_excludes(card, week):
+        return False
+    select_all = _select_all_row(card)
+    return select_all is None or not _row_checked(select_all)
+
+
+def _select_all_row(card: WebElement | None) -> WebElement | None:
+    if card is None:
+        return None
+    try:
+        for row in card.find_elements(By.CSS_SELECTOR, "div.slicerItemContainer"):
+            labels = row.find_elements(By.CSS_SELECTOR, "span.slicerText")
+            if labels and _is_select_all(labels[0].text.strip()):
+                return row
+    except StaleElementReferenceException:
+        return None
+    return None
+
+
+def _filter_excludes(card: WebElement | None, value: str) -> bool:
+    if card is None:
+        return False
+    try:
+        text = _normalized(card.text).replace("'", "").replace("’", "")
+    except StaleElementReferenceException:
+        return False
+    value_n = _normalized(value)
+    return f"nest pas {value_n}" in text or f"is not {value_n}" in text
 
 
 def _week_rows(driver: WebDriver) -> list[tuple[str, str, WebElement]]:
