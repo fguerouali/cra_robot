@@ -652,28 +652,30 @@ def _week_values(driver: WebDriver) -> list[str]:
 
 
 def _expand_weekly_activities(driver: WebDriver, week: str, resource_name: str) -> None:
-    """Click the plus beside the resource name. A minus means the row is already open."""
+    """Open the resource row one level, so the weekly PDF shows the project.
+
+    A minus, or a project already visible under the name, means the row is open
+    and must not be clicked again.
+    """
     say(f"Expanding the activities for week {week}")
     deadline = time.monotonic() + 25
     clicks = 0
     clicked_at = 0.0
     try:
         while time.monotonic() < deadline:
-            kind, button = _name_row(driver, resource_name)
+            kind, button, origin = _name_row(driver, resource_name)
             if kind == "minus":
                 return
-            if kind != "plus" or button is None or clicks >= 4 or time.monotonic() - clicked_at < 2:
+            if kind != "plus" or button is None or clicks >= 4 or time.monotonic() - clicked_at < 1.5:
                 time.sleep(0.4)
                 continue
-            try:
-                driver.execute_script("arguments[0].scrollIntoView({block:'center', inline:'nearest'})", button)
-            except WebDriverException:
-                pass
-            _press(driver, button)
+            _press(driver, button, origin)
             clicks += 1
             clicked_at = time.monotonic()
-            time.sleep(0.8)
-        kind, _ = _name_row(driver, resource_name)
+            time.sleep(1.0)
+            if clicks == 1 and _name_row(driver, resource_name)[0] == "plus":
+                _press_expand_level(driver)
+        kind, _, _ = _name_row(driver, resource_name)
         if kind == "minus":
             return
         raise RuntimeError(f"Could not expand the activities for week {week}. The plus next to the name did not open.")
@@ -681,17 +683,39 @@ def _expand_weekly_activities(driver: WebDriver, week: str, resource_name: str) 
         driver.switch_to.default_content()
 
 
-def _press(driver: WebDriver, name: WebElement) -> None:
-    """Click the plus, which sits just left of the name. The matrix ignores a scripted click."""
-    width = max(name.size.get("width") or 0, 1)
-    for gap in (14, 22):
-        try:
-            ActionChains(driver).move_to_element_with_offset(name, -(width / 2) - gap, 0).pause(0.1).click().perform()
-            return
-        except WebDriverException:
-            continue
+def _press(driver: WebDriver, button: WebElement, origin: tuple[float, float]) -> None:
+    """Click the matrix plus. A scripted click is ignored, so the pointer goes through Chrome itself."""
     try:
-        name.click()
+        driver.execute_script("arguments[0].scrollIntoView({block:'center', inline:'center'})", button)
+    except WebDriverException:
+        pass
+    try:
+        left, top, width, height = driver.execute_script(
+            "const r = arguments[0].getBoundingClientRect(); return [r.left, r.top, r.width, r.height];",
+            button,
+        )
+    except WebDriverException:
+        return
+    x = origin[0] + float(left) + (12 if float(width) > 70 else float(width) / 2)
+    y = origin[1] + float(top) + float(height) / 2
+    for event_type, buttons, count in (("mouseMoved", 0, 0), ("mousePressed", 1, 1), ("mouseReleased", 0, 1)):
+        try:
+            driver.execute_cdp_cmd(
+                "Input.dispatchMouseEvent",
+                {"type": event_type, "x": x, "y": y, "button": "left", "buttons": buttons, "clickCount": count},
+            )
+        except WebDriverException:
+            return
+
+
+def _press_expand_level(driver: WebDriver) -> None:
+    """Use the matrix command that opens every visible row by one level."""
+    driver.switch_to.default_content()
+    button = _expand_level_button(driver, 0)
+    if button is None:
+        return
+    try:
+        button.click()
     except WebDriverException:
         pass
 
@@ -709,44 +733,54 @@ const shown = (el) => {
   return box.width > 4 && box.height > 4 && style.visibility !== "hidden" && style.display !== "none";
 };
 const own = (el) => norm([...el.childNodes].filter((node) => node.nodeType === 3).map((node) => node.textContent).join(" "));
+const textOf = (el) => (own(el) || (el.children.length ? "" : norm(el.textContent))).replace(/^[+\\u2212\\u2013-]\\s*/, "");
+function* nodes(root) {
+  const all = root.querySelectorAll ? root.querySelectorAll("*") : [];
+  for (const el of all) {
+    yield el;
+    if (el.shadowRoot) yield* nodes(el.shadowRoot);
+  }
+}
+const parentOf = (el) => el.parentElement || (el.getRootNode && el.getRootNode().host) || null;
 let label = null;
-for (const el of document.querySelectorAll("div, span, td, a")) {
-  const text = (own(el) || (el.children.length ? "" : norm(el.textContent))).replace(/^[+\\u2212\\u2013-]\\s*/, "");
-  if (text !== target || !shown(el)) continue;
+for (const el of nodes(document)) {
+  if (textOf(el) !== target || !shown(el)) continue;
   if (!label || el.getBoundingClientRect().width < label.getBoundingClientRect().width) label = el;
 }
 if (!label) return null;
 const nameBox = label.getBoundingClientRect();
-const clue = (el) => [
-  el.className && el.className.baseVal || el.className || "",
-  el.getAttribute("aria-label"), el.getAttribute("title"), el.getAttribute("aria-expanded"),
-].join(" ");
-const nameMid = nameBox.top + nameBox.height / 2;
-let node = label.parentElement;
-let hint = "";
-let expanded = "";
-for (let depth = 0; depth < 5 && node; depth += 1) {
-  const value = node.getAttribute && node.getAttribute("aria-expanded");
-  if (value === "true" || value === "false") expanded = value;
-  for (const el of node.querySelectorAll("*")) {
-    const box = el.getBoundingClientRect();
-    const mid = box.top + box.height / 2;
-    if (box.right > nameBox.left + 4 || Math.abs(mid - nameMid) > 16) continue;
-    hint += " " + clue(el);
-  }
-  node = node.parentElement;
-}
-const folded = norm(hint);
-const saysMinus = expanded === "true" || /explore-content-minus|chevrondown|glyph-mini-contract/.test(folded);
-const top = nameBox.bottom;
-const projectOpen = [...document.querySelectorAll("div, span, td")].some((el) => {
-  const text = own(el) || (el.children.length ? "" : norm(el.textContent));
+const projectOpen = [...nodes(document)].some((el) => {
+  const text = own(el);
   if (!text || text === target || text === "total" || text === "ressource" || /^[\\d.,]+$/.test(text) || !shown(el)) return false;
   const box = el.getBoundingClientRect();
-  return box.top >= top - 2 && box.top < top + 42 && box.left < nameBox.right + 80 && box.left > nameBox.left - 80;
+  return box.top >= nameBox.bottom - 2 && box.top < nameBox.bottom + 48 && box.left < nameBox.right + 40 && box.left > nameBox.left - 40;
 });
-if (saysMinus || projectOpen) return ["minus", label];
-return ["plus", label];
+if (projectOpen) return ["minus", label];
+const nameMid = nameBox.top + nameBox.height / 2;
+const scope = [];
+let node = label;
+for (let depth = 0; depth < 8 && node; depth += 1) {
+  scope.push(node);
+  if (node.querySelectorAll) scope.push(...node.querySelectorAll("*"));
+  node = parentOf(node);
+}
+const cls = (el) => String((el.className && el.className.baseVal) || el.className || "");
+const candidates = scope.filter((el) => {
+  if (el === label || !shown(el)) return false;
+  const box = el.getBoundingClientRect();
+  const mid = box.top + box.height / 2;
+  if (box.width > 48 || box.height > 48) return false;
+  if (Math.abs(mid - nameMid) > 18 || box.left + box.width / 2 > nameBox.left + 8) return false;
+  const mark = norm(cls(el) + " " + (el.getAttribute("aria-label") || "") + " " + (el.getAttribute("title") || ""));
+  return Boolean(el.getAttribute("aria-expanded") || el.getAttribute("role") === "button" || /plus|minus|chevron|expand|develop|reduire|collapse/.test(mark));
+});
+candidates.sort((a, b) => (a.getBoundingClientRect().width * a.getBoundingClientRect().height) - (b.getBoundingClientRect().width * b.getBoundingClientRect().height));
+const button = candidates[0] || label;
+const mark = norm(cls(button) + " " + (button.getAttribute("aria-label") || "") + " " + (button.getAttribute("title") || ""));
+const expanded = button.getAttribute("aria-expanded") || "";
+const aria = norm((button.getAttribute("aria-label") || "") + " " + (button.getAttribute("title") || ""));
+if (expanded === "true" || /explore-content-minus|content-single-minus|chevrondown/.test(mark) || /^reduire|^collapse/.test(aria)) return ["minus", button];
+return ["plus", button];
 """
 
 _OPEN_JS = """
@@ -780,35 +814,95 @@ return false;
 """
 
 
-def _name_row(driver: WebDriver, resource_name: str) -> tuple[str, WebElement | None]:
-    """plus, minus, or none for the icon beside the resource name."""
+def _name_row(driver: WebDriver, resource_name: str) -> tuple[str, WebElement | None, tuple[float, float]]:
+    """plus, minus, or none for the icon beside the resource name, and where its frame sits."""
     driver.switch_to.default_content()
-    return _name_row_here(driver, resource_name, 0)
+    return _name_row_here(driver, resource_name, 0, (0.0, 0.0))
 
 
-def _name_row_here(driver: WebDriver, resource_name: str, depth: int) -> tuple[str, WebElement | None]:
+def _name_row_here(
+    driver: WebDriver, resource_name: str, depth: int, origin: tuple[float, float]
+) -> tuple[str, WebElement | None, tuple[float, float]]:
     try:
         found = driver.execute_script(_PLUS_JS, resource_name)
     except WebDriverException:
         found = None
     if found:
-        return str(found[0]), found[1]
+        return str(found[0]), found[1], origin
     if depth >= 4:
-        return "none", None
+        return "none", None, origin
+    for frame in driver.find_elements(By.CSS_SELECTOR, "iframe"):
+        try:
+            left, top = driver.execute_script(
+                "const r = arguments[0].getBoundingClientRect(); return [r.left, r.top];",
+                frame,
+            )
+            driver.switch_to.frame(frame)
+        except WebDriverException:
+            continue
+        state, button, point = _name_row_here(
+            driver, resource_name, depth + 1, (origin[0] + float(left), origin[1] + float(top))
+        )
+        if state != "none":
+            return state, button, point
+        try:
+            driver.switch_to.parent_frame()
+        except WebDriverException:
+            driver.switch_to.default_content()
+            return "none", None, origin
+    return "none", None, origin
+
+
+_LEVEL_JS = """
+const norm = (value) => (value || "")
+  .normalize("NFD").replace(/[\\u0300-\\u036f]/g, "")
+  .replace(/\\s+/g, " ").trim().toLowerCase();
+const labels = [
+  "expand all down one level",
+  "developper tout d un niveau",
+  "developper tout d'un niveau",
+  "tout developper d un niveau",
+];
+function* nodes(root) {
+  const all = root.querySelectorAll ? root.querySelectorAll("*") : [];
+  for (const el of all) {
+    yield el;
+    if (el.shadowRoot) yield* nodes(el.shadowRoot);
+  }
+}
+for (const el of nodes(document)) {
+  const text = norm([el.getAttribute("aria-label"), el.getAttribute("title"), el.textContent].filter(Boolean).join(" "));
+  if (!labels.some((label) => text === label || text.startsWith(label))) continue;
+  const box = el.getBoundingClientRect();
+  if (box.width > 2 && box.height > 2) return el;
+}
+return null;
+"""
+
+
+def _expand_level_button(driver: WebDriver, depth: int):
+    try:
+        found = driver.execute_script(_LEVEL_JS)
+    except WebDriverException:
+        found = None
+    if found is not None:
+        return found
+    if depth >= 4:
+        return None
     for frame in driver.find_elements(By.CSS_SELECTOR, "iframe"):
         try:
             driver.switch_to.frame(frame)
         except WebDriverException:
             continue
-        state, button = _name_row_here(driver, resource_name, depth + 1)
-        if state != "none":
-            return state, button
+        found = _expand_level_button(driver, depth + 1)
+        if found is not None:
+            return found
         try:
             driver.switch_to.parent_frame()
         except WebDriverException:
             driver.switch_to.default_content()
-            return "none", None
-    return "none", None
+            return None
+    return None
 
 
 def _plus_beside_name(driver: WebDriver, resource_name: str):
