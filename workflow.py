@@ -681,15 +681,19 @@ def _expand_weekly_activities(driver: WebDriver, week: str, resource_name: str) 
         driver.switch_to.default_content()
 
 
-def _press(driver: WebDriver, button: WebElement) -> None:
-    """A real mouse click. The matrix ignores a scripted click. A redrawn button is found again next time."""
-    try:
-        ActionChains(driver).move_to_element(button).pause(0.1).click().perform()
-    except WebDriverException:
+def _press(driver: WebDriver, name: WebElement) -> None:
+    """Click the plus, which sits just left of the name. The matrix ignores a scripted click."""
+    width = max(name.size.get("width") or 0, 1)
+    for gap in (14, 22):
         try:
-            driver.execute_script("arguments[0].click()", button)
+            ActionChains(driver).move_to_element_with_offset(name, -(width / 2) - gap, 0).pause(0.1).click().perform()
+            return
         except WebDriverException:
-            pass
+            continue
+    try:
+        name.click()
+    except WebDriverException:
+        pass
 
 
 _PLUS_JS = """
@@ -713,41 +717,36 @@ for (const el of document.querySelectorAll("div, span, td, a")) {
 }
 if (!label) return null;
 const nameBox = label.getBoundingClientRect();
-const pool = [];
+const clue = (el) => [
+  el.className && el.className.baseVal || el.className || "",
+  el.getAttribute("aria-label"), el.getAttribute("title"), el.getAttribute("aria-expanded"),
+].join(" ");
+const nameMid = nameBox.top + nameBox.height / 2;
 let node = label.parentElement;
+let hint = "";
+let expanded = "";
 for (let depth = 0; depth < 5 && node; depth += 1) {
-  pool.push(...node.querySelectorAll("*"));
+  const value = node.getAttribute && node.getAttribute("aria-expanded");
+  if (value === "true" || value === "false") expanded = value;
+  for (const el of node.querySelectorAll("*")) {
+    const box = el.getBoundingClientRect();
+    const mid = box.top + box.height / 2;
+    if (box.right > nameBox.left + 4 || Math.abs(mid - nameMid) > 16) continue;
+    hint += " " + clue(el);
+  }
   node = node.parentElement;
 }
-const icons = pool.filter((el) => {
-  if (!shown(el) || el === label || el.contains(label)) return false;
+const folded = norm(hint);
+const saysMinus = expanded === "true" || /explore-content-minus|chevrondown|glyph-mini-contract/.test(folded);
+const top = nameBox.bottom;
+const projectOpen = [...document.querySelectorAll("div, span, td")].some((el) => {
+  const text = own(el) || (el.children.length ? "" : norm(el.textContent));
+  if (!text || text === target || text === "total" || text === "ressource" || /^[\\d.,]+$/.test(text) || !shown(el)) return false;
   const box = el.getBoundingClientRect();
-  if (box.width < 6 || box.height < 6 || box.width > 40 || box.height > 40) return false;
-  const iconMidX = box.left + box.width / 2;
-  const nameMidX = nameBox.left + nameBox.width / 2;
-  if (iconMidX >= nameMidX) return false;
-  const mid = box.top + box.height / 2;
-  const nameMid = nameBox.top + nameBox.height / 2;
-  return Math.abs(mid - nameMid) <= 16;
+  return box.top >= top - 2 && box.top < top + 42 && box.left < nameBox.right + 80 && box.left > nameBox.left - 80;
 });
-icons.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
-if (!icons.length) return ["none", null];
-const icon = icons[0].closest("button, [role='button']") || icons[0];
-const bits = [];
-for (const el of [icon, ...icon.querySelectorAll("*")]) {
-  bits.push(el.getAttribute("aria-label"), el.getAttribute("title"), el.textContent);
-  try {
-    bits.push(getComputedStyle(el, "::before").content, getComputedStyle(el, "::after").content);
-  } catch (error) {}
-}
-const raw = bits.filter(Boolean).join(" ").replace(/["']/g, "");
-const folded = norm(raw);
-const expanded = icon.getAttribute("aria-expanded") || "";
-const mark = norm(icon.textContent || "").replace(/\\s/g, "");
-const minus = expanded === "true" || /\\bcollapse\\b|\\breduire\\b/.test(folded)
-  || mark === "-" || mark === "\\u2212" || /(?:^|\\s)[\\u2212\\u2013\\u2014](?:\\s|$)/.test(raw);
-if (minus) return ["minus", icon];
-return ["plus", icon];
+if (saysMinus || projectOpen) return ["minus", label];
+return ["plus", label];
 """
 
 _OPEN_JS = """
