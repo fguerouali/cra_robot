@@ -652,9 +652,10 @@ def _week_values(driver: WebDriver) -> list[str]:
 
 
 def _expand_weekly_activities(driver: WebDriver, week: str, resource_name: str) -> None:
-    """Open two matrix levels: the plus beside the resource, then the plus on the project row.
+    """Open the plus beside the resource, then the plus on the project row when it is there.
 
-    A minus at either level is left untouched. The icons are the <i> glyphs inside the matrix.
+    A missing second plus is ignored and the export continues. A minus at either level is left untouched.
+    The icons are the <i> glyphs inside the matrix.
     """
     say(f"Expanding the activities for week {week}")
     time.sleep(0.6)
@@ -666,7 +667,8 @@ def _expand_weekly_activities(driver: WebDriver, week: str, resource_name: str) 
 
 
 def _open_matrix_level(driver: WebDriver, week: str, resource_name: str, level: int) -> None:
-    deadline = time.monotonic() + 18
+    # Level 1 (the plus beside the name) is required. Level 2 (the project row) is optional.
+    deadline = time.monotonic() + (18 if level == 1 else 5)
     clicks = 0
     clicked_at = 0.0
     while time.monotonic() < deadline:
@@ -674,6 +676,9 @@ def _open_matrix_level(driver: WebDriver, week: str, resource_name: str, level: 
         if kind == "minus":
             debug(f"Week {week}: level {level} already open")
             return
+        if kind == "none" and level == 2:
+            time.sleep(0.35)
+            continue
         if kind != "plus" or icon is None or clicks >= 3 or time.monotonic() - clicked_at < 1.2:
             time.sleep(0.35)
             continue
@@ -683,10 +688,10 @@ def _open_matrix_level(driver: WebDriver, week: str, resource_name: str, level: 
         clicked_at = time.monotonic()
         time.sleep(0.8)
     kind, _, _ = _matrix_icon(driver, resource_name, level)
-    if kind == "minus":
+    if kind == "minus" or level == 2:
+        if level == 2 and kind != "minus":
+            debug(f"Week {week}: second plus not found, continuing")
         return
-    if level == 2 and kind == "none":
-        raise RuntimeError(f"Could not expand the activities for week {week}. The plus next to the name did not open.")
     raise RuntimeError(f"Could not expand the activities for week {week}. The plus next to the name did not open.")
 
 
