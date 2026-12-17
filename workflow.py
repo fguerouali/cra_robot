@@ -652,22 +652,17 @@ def _week_values(driver: WebDriver) -> list[str]:
 
 
 def _expand_weekly_activities(driver: WebDriver, week: str, resource_name: str) -> None:
-    """Open one level of the weekly matrix: the plus beside the resource name, for this week.
-
-    The matrix keeps the row open from one week to the next. The icon beside the
-    name is then a minus, and clicking it would close the activities. The row is
-    opened only while it is closed.
-    """
+    """Click the plus beside the resource name. A minus means the row is already open."""
     say(f"Expanding the activities for week {week}")
     deadline = time.monotonic() + 25
     clicks = 0
-    opened_at = 0.0
+    clicked_at = 0.0
     try:
         while time.monotonic() < deadline:
-            state, button = _name_row(driver, resource_name)
-            if state == "open" or (opened_at and _activities_visible(driver, resource_name)):
+            kind, button = _name_row(driver, resource_name)
+            if kind == "minus":
                 return
-            if button is None or state != "closed" or clicks >= 3 or time.monotonic() - opened_at < 3:
+            if kind != "plus" or button is None or clicks >= 3 or time.monotonic() - clicked_at < 2:
                 time.sleep(0.4)
                 continue
             try:
@@ -676,8 +671,11 @@ def _expand_weekly_activities(driver: WebDriver, week: str, resource_name: str) 
                 pass
             _press(driver, button)
             clicks += 1
-            opened_at = time.monotonic()
+            clicked_at = time.monotonic()
             time.sleep(0.8)
+        kind, _ = _name_row(driver, resource_name)
+        if kind != "plus":
+            return
         raise RuntimeError(f"Could not expand the activities for week {week}. The plus next to the name did not open.")
     finally:
         driver.switch_to.default_content()
@@ -731,30 +729,29 @@ const icons = pool.filter((el) => {
   return Math.abs(mid - nameMid) <= 14;
 });
 icons.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
-if (!icons.length) return ["missing", null];
+if (!icons.length) return ["none", null];
 const icon = icons[0].closest("button, [role='button']") || icons[0];
-const hint = [icon, ...icon.querySelectorAll("*")].map((el) => [
-  el.getAttribute("aria-label"), el.getAttribute("title"), el.getAttribute("aria-expanded"),
-  typeof el.className === "string" ? el.className : (el.className && el.className.baseVal) || "",
-  el.children.length ? "" : el.textContent,
-].join(" ")).join(" ");
-const folded = norm(hint);
-const opened = icon.getAttribute("aria-expanded") === "true"
-  || /collapse|reduire|chevron.?down|caretdown|minus|glyph-mini-contract/.test(folded);
-const closed = icon.getAttribute("aria-expanded") === "false"
-  || /expand|developper|chevron.?right|caretright|plus|glyph-mini-expand/.test(folded);
-let state = opened && !closed ? "open" : closed && !opened ? "closed" : "";
-if (!state) {
-  const top = label.getBoundingClientRect().bottom;
-  const below = [...document.querySelectorAll("div, span, td")].some((el) => {
-    const text = own(el) || (el.children.length ? "" : norm(el.textContent));
-    if (!text || text === target || text === "total" || !shown(el)) return false;
-    const box = el.getBoundingClientRect();
-    return box.top >= top - 2 && box.top < top + 90;
-  });
-  state = below ? "open" : "closed";
+const bits = [];
+for (const el of [icon, ...icon.querySelectorAll("*")]) {
+  bits.push(el.getAttribute("aria-label"), el.getAttribute("title"), el.textContent);
+  try {
+    bits.push(getComputedStyle(el, "::before").content, getComputedStyle(el, "::after").content);
+  } catch (error) {}
 }
-return [state, icon];
+const raw = bits.filter(Boolean).join(" ").replace(/["']/g, "");
+const folded = norm(raw);
+const expanded = icon.getAttribute("aria-expanded")
+  || (icon.closest("[aria-expanded]") && icon.closest("[aria-expanded]").getAttribute("aria-expanded"))
+  || "";
+const minus = expanded === "true" || /\\bcollapse\\b|\\breduire\\b|\\bminus\\b/.test(folded)
+  || /(?:^|\\s)[\\u2212\\u2013\\u2014-](?:\\s|$)/.test(raw);
+const plus = expanded === "false" || /\\bexpand\\b|\\bdevelopper\\b|\\bplus\\b/.test(folded)
+  || /(?:^|\\s)\\+(?:\\s|$)/.test(raw);
+if (minus && !plus) return ["minus", icon];
+if (plus && !minus) return ["plus", icon];
+if (expanded === "true") return ["minus", icon];
+if (expanded === "false") return ["plus", icon];
+return ["none", icon];
 """
 
 _OPEN_JS = """
@@ -789,7 +786,7 @@ return false;
 
 
 def _name_row(driver: WebDriver, resource_name: str) -> tuple[str, WebElement | None]:
-    """Whether the name row is open, closed, or absent, and the icon beside the name."""
+    """plus, minus, or none for the icon beside the resource name."""
     driver.switch_to.default_content()
     return _name_row_here(driver, resource_name, 0)
 
@@ -802,21 +799,21 @@ def _name_row_here(driver: WebDriver, resource_name: str, depth: int) -> tuple[s
     if found:
         return str(found[0]), found[1]
     if depth >= 4:
-        return "missing", None
+        return "none", None
     for frame in driver.find_elements(By.CSS_SELECTOR, "iframe"):
         try:
             driver.switch_to.frame(frame)
         except WebDriverException:
             continue
         state, button = _name_row_here(driver, resource_name, depth + 1)
-        if state != "missing":
+        if state != "none":
             return state, button
         try:
             driver.switch_to.parent_frame()
         except WebDriverException:
             driver.switch_to.default_content()
-            return "missing", None
-    return "missing", None
+            return "none", None
+    return "none", None
 
 
 def _plus_beside_name(driver: WebDriver, resource_name: str):
