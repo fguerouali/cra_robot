@@ -662,7 +662,7 @@ def _expand_weekly_activities(driver: WebDriver, week: str, resource_name: str) 
             kind, button = _name_row(driver, resource_name)
             if kind == "minus":
                 return
-            if kind != "plus" or button is None or clicks >= 3 or time.monotonic() - clicked_at < 2:
+            if kind != "plus" or button is None or clicks >= 4 or time.monotonic() - clicked_at < 2:
                 time.sleep(0.4)
                 continue
             try:
@@ -674,7 +674,7 @@ def _expand_weekly_activities(driver: WebDriver, week: str, resource_name: str) 
             clicked_at = time.monotonic()
             time.sleep(0.8)
         kind, _ = _name_row(driver, resource_name)
-        if kind != "plus":
+        if kind == "minus":
             return
         raise RuntimeError(f"Could not expand the activities for week {week}. The plus next to the name did not open.")
     finally:
@@ -707,7 +707,7 @@ const shown = (el) => {
 const own = (el) => norm([...el.childNodes].filter((node) => node.nodeType === 3).map((node) => node.textContent).join(" "));
 let label = null;
 for (const el of document.querySelectorAll("div, span, td, a")) {
-  const text = own(el) || (el.children.length ? "" : norm(el.textContent));
+  const text = (own(el) || (el.children.length ? "" : norm(el.textContent))).replace(/^[+\\u2212\\u2013-]\\s*/, "");
   if (text !== target || !shown(el)) continue;
   if (!label || el.getBoundingClientRect().width < label.getBoundingClientRect().width) label = el;
 }
@@ -722,11 +722,13 @@ for (let depth = 0; depth < 5 && node; depth += 1) {
 const icons = pool.filter((el) => {
   if (!shown(el) || el === label || el.contains(label)) return false;
   const box = el.getBoundingClientRect();
-  if (box.width < 8 || box.height < 8 || box.width > 36 || box.height > 36) return false;
-  if (box.right > nameBox.left + 6) return false;
+  if (box.width < 6 || box.height < 6 || box.width > 40 || box.height > 40) return false;
+  const iconMidX = box.left + box.width / 2;
+  const nameMidX = nameBox.left + nameBox.width / 2;
+  if (iconMidX >= nameMidX) return false;
   const mid = box.top + box.height / 2;
   const nameMid = nameBox.top + nameBox.height / 2;
-  return Math.abs(mid - nameMid) <= 14;
+  return Math.abs(mid - nameMid) <= 16;
 });
 icons.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
 if (!icons.length) return ["none", null];
@@ -740,18 +742,12 @@ for (const el of [icon, ...icon.querySelectorAll("*")]) {
 }
 const raw = bits.filter(Boolean).join(" ").replace(/["']/g, "");
 const folded = norm(raw);
-const expanded = icon.getAttribute("aria-expanded")
-  || (icon.closest("[aria-expanded]") && icon.closest("[aria-expanded]").getAttribute("aria-expanded"))
-  || "";
-const minus = expanded === "true" || /\\bcollapse\\b|\\breduire\\b|\\bminus\\b/.test(folded)
-  || /(?:^|\\s)[\\u2212\\u2013\\u2014-](?:\\s|$)/.test(raw);
-const plus = expanded === "false" || /\\bexpand\\b|\\bdevelopper\\b|\\bplus\\b/.test(folded)
-  || /(?:^|\\s)\\+(?:\\s|$)/.test(raw);
-if (minus && !plus) return ["minus", icon];
-if (plus && !minus) return ["plus", icon];
-if (expanded === "true") return ["minus", icon];
-if (expanded === "false") return ["plus", icon];
-return ["none", icon];
+const expanded = icon.getAttribute("aria-expanded") || "";
+const mark = norm(icon.textContent || "").replace(/\\s/g, "");
+const minus = expanded === "true" || /\\bcollapse\\b|\\breduire\\b/.test(folded)
+  || mark === "-" || mark === "\\u2212" || /(?:^|\\s)[\\u2212\\u2013\\u2014](?:\\s|$)/.test(raw);
+if (minus) return ["minus", icon];
+return ["plus", icon];
 """
 
 _OPEN_JS = """
