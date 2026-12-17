@@ -11,7 +11,7 @@ from pathlib import Path
 from re import sub
 
 from pypdf import PdfWriter
-from paths import DOWNLOADS
+from paths import DOWNLOADS, LOGS
 from signature import has_signature, sign_pdf
 from selenium.common.exceptions import (
     ElementClickInterceptedException,
@@ -692,6 +692,7 @@ def _open_matrix_level(driver: WebDriver, week: str, resource_name: str, level: 
         if level == 2 and kind != "minus":
             debug(f"Week {week}: second plus not found, continuing")
         return
+    _report_matrix(driver, resource_name)
     raise RuntimeError(f"Could not expand the activities for week {week}. The plus next to the name did not open.")
 
 
@@ -750,8 +751,39 @@ const signOf = (el) => {
 
 // The name is also in the summary card at the top of the weekly page; only the matrix has the plus.
 const isMatrix = (visual) => !!visual.querySelector(".pivotTable, .tableEx, [role='grid'], .expandCollapseButton");
-const visuals = [...document.querySelectorAll("visual-modern")]
-  .sort((a, b) => Number(isMatrix(b)) - Number(isMatrix(a)));
+const named = [...document.querySelectorAll("visual-modern")].filter((v) => clean(v.innerText || "").includes(target));
+const visuals = named.some(isMatrix) ? named.filter(isMatrix) : named;
+
+// The ⊟/⊞ glyphs are not reliable to read, so a row counts as open when the next row
+// below it in the row headers is indented further (its project, or its activity).
+// Boxes of the text itself (not of its cell, which may also hold the icon).
+const words = (visual) => {
+  const found = [];
+  const walk = document.createTreeWalker(visual, NodeFilter.SHOW_TEXT);
+  for (let node = walk.nextNode(); node; node = walk.nextNode()) {
+    const text = clean(node.textContent);
+    if (!text || text === "total" || /^[0-9.,/\\s%-]+$/.test(text) || !shown(node.parentElement)) continue;
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    const box = range.getBoundingClientRect();
+    if (box.width > 0 && box.height > 0) found.push(box);
+  }
+  return found;
+};
+const hasChild = (visual, box) => {
+  const below = words(visual)
+    .filter((b) => b.top > box.top + 4 && b.left < box.right)
+    .sort((a, b) => a.top - b.top);
+  return below.length > 0 && below[0].top - box.bottom < 30 && below[0].left > box.left + 4;
+};
+const textBeside = (visual, icon) => {
+  const box = icon.getBoundingClientRect();
+  const middle = box.top + box.height / 2;
+  return words(visual)
+    .filter((b) => Math.abs(b.top + b.height / 2 - middle) < 8 && b.left >= box.right - 2)
+    .sort((a, b) => a.left - b.left)[0] || null;
+};
+
 for (const visual of visuals) {
   if (!clean(visual.innerText || "").includes(target)) continue;
   const icons = [...visual.querySelectorAll("i")].filter((el) => {
@@ -783,12 +815,58 @@ for (const visual of visuals) {
   }
   const icon = rows[level - 1];
   if (!icon) continue;
-  const sign = signOf(icon) || (isMatrix(visual) ? "plus" : "");
+  const anchor = textBeside(visual, icon);
+  if (anchor && hasChild(visual, anchor)) return ["minus", icon];
+  const sign = anchor ? "plus" : signOf(icon) || (isMatrix(visual) ? "plus" : "");
   if (!sign) continue;
   return [sign, icon];
 }
 return ["none", null];
 """
+
+
+_MATRIX_REPORT_JS = """
+const norm = (value) => (value || "").normalize("NFD").replace(/[\\u0300-\\u036f]/g, "").replace(/\\s+/g, " ").trim().toLowerCase();
+const target = norm(arguments[0]);
+const words = target.split(" ").filter((w) => w.length >= 3);
+const lines = [];
+const html = [];
+const visuals = [...document.querySelectorAll("visual-modern")];
+lines.push(`visuals=${visuals.length} iframes=${document.querySelectorAll("iframe").length} expandCollapse=${document.querySelectorAll(".expandCollapseButton").length}`);
+visuals.forEach((visual, index) => {
+  const text = norm(visual.innerText);
+  if (!words.some((w) => text.includes(w))) return;
+  const kind = visual.querySelector(".pivotTable") ? "pivotTable" : visual.querySelector(".tableEx") ? "tableEx"
+    : visual.querySelector("[role='grid']") ? "grid" : "other";
+  const icons = [...visual.querySelectorAll("i, .expandCollapseButton, [aria-expanded]")].slice(0, 8).map((el) => {
+    const box = el.getBoundingClientRect();
+    const cls = String((el.className && el.className.baseVal) || el.className || "").slice(0, 70);
+    const exp = el.closest("[aria-expanded]");
+    return `<${el.tagName.toLowerCase()} .${cls} txt="${(el.textContent || "").trim().slice(0, 4)}" exp=${exp ? exp.getAttribute("aria-expanded") : "-"} at ${Math.round(box.left)},${Math.round(box.top)} ${Math.round(box.width)}x${Math.round(box.height)}>`;
+  });
+  const names = [...visual.querySelectorAll("div, span")].filter((el) => words.some((w) => norm(el.textContent).includes(w)) && el.children.length === 0)
+    .slice(0, 3).map((el) => { const b = el.getBoundingClientRect(); return `"${el.textContent.trim().slice(0, 40)}"@${Math.round(b.left)},${Math.round(b.top)}`; });
+  lines.push(`visual ${index} ${kind}: names ${names.join(" ") || "-"} | icons ${icons.join(" ") || "none"}`);
+  html.push(`<!-- visual ${index} ${kind} -->\\n` + visual.outerHTML.slice(0, 300000));
+});
+return [lines, html.join("\\n\\n")];
+"""
+
+
+def _report_matrix(driver: WebDriver, resource_name: str) -> None:
+    """Say what the weekly page holds around the name, so a missed plus can be fixed from the run log."""
+    try:
+        driver.switch_to.default_content()
+        lines, html = driver.execute_script(_MATRIX_REPORT_JS, resource_name)
+        for line in lines:
+            say(f"Matrix check · {line}")
+        if html:
+            path = LOGS / f"matrix-{time.strftime('%Y%m%d-%H%M%S')}.html"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(html, encoding="utf-8")
+            say(f"Matrix check · page saved to {path.name} in the logs folder")
+    except Exception as exc:  # the report must never hide the real failure
+        debug(f"Matrix check failed: {exc}")
 
 
 def _matrix_icon(
