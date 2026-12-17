@@ -655,19 +655,20 @@ def _expand_weekly_activities(driver: WebDriver, week: str, resource_name: str) 
     """Open the plus beside the resource, then the plus on the project row when it is there.
 
     A missing second plus is ignored and the export continues. A minus at either level is left untouched.
+    A week with no row for the resource (an empty table) has no plus at all and is exported as shown.
     The icons are the <i> glyphs inside the matrix.
     """
     say(f"Expanding the activities for week {week}")
     time.sleep(0.6)
     try:
-        for level in (1, 2):
-            _open_matrix_level(driver, week, resource_name, level)
+        if _open_matrix_level(driver, week, resource_name, 1):
+            _open_matrix_level(driver, week, resource_name, 2)
     finally:
         driver.switch_to.default_content()
 
 
-def _open_matrix_level(driver: WebDriver, week: str, resource_name: str, level: int) -> None:
-    # Level 1 (the plus beside the name) is required. Level 2 (the project row) is optional.
+def _open_matrix_level(driver: WebDriver, week: str, resource_name: str, level: int) -> bool:
+    """True once this level is open; False when it has no plus to open."""
     deadline = time.monotonic() + (18 if level == 1 else 5)
     clicks = 0
     clicked_at = 0.0
@@ -675,7 +676,7 @@ def _open_matrix_level(driver: WebDriver, week: str, resource_name: str, level: 
         kind, icon, origin = _matrix_icon(driver, resource_name, level)
         if kind == "minus":
             debug(f"Week {week}: level {level} already open")
-            return
+            return True
         if kind == "none" and level == 2:
             time.sleep(0.35)
             continue
@@ -688,10 +689,15 @@ def _open_matrix_level(driver: WebDriver, week: str, resource_name: str, level: 
         clicked_at = time.monotonic()
         time.sleep(0.8)
     kind, _, _ = _matrix_icon(driver, resource_name, level)
-    if kind == "minus" or level == 2:
-        if level == 2 and kind != "minus":
-            debug(f"Week {week}: second plus not found, continuing")
-        return
+    if kind == "minus":
+        return True
+    if level == 2:
+        debug(f"Week {week}: second plus not found, continuing")
+        return False
+    if not clicks:
+        _report_matrix(driver, resource_name)
+        say(f"Week {week} shows no row for {resource_name}, so there is nothing to expand. Downloading it as shown")
+        return False
     _report_matrix(driver, resource_name)
     raise RuntimeError(f"Could not expand the activities for week {week}. The plus next to the name did not open.")
 
@@ -859,12 +865,12 @@ def _report_matrix(driver: WebDriver, resource_name: str) -> None:
         driver.switch_to.default_content()
         lines, html = driver.execute_script(_MATRIX_REPORT_JS, resource_name)
         for line in lines:
-            say(f"Matrix check · {line}")
+            debug(f"Matrix check · {line}")
         if html:
             path = LOGS / f"matrix-{time.strftime('%Y%m%d-%H%M%S')}.html"
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(html, encoding="utf-8")
-            say(f"Matrix check · page saved to {path.name} in the logs folder")
+            debug(f"Matrix check · page saved to {path.name} in the logs folder")
     except Exception as exc:  # the report must never hide the real failure
         debug(f"Matrix check failed: {exc}")
 
