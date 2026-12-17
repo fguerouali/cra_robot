@@ -1074,7 +1074,7 @@ def transfer(
     _step("Opening")
     _open_row(driver, monthly.name)
     _step("Filling the form")
-    _type_into(driver, ("Raison Sociale Fournisseur", "Raison sociale"), company)
+    _type_into(driver, ("Raison Sociale Fournisseur", "Raison sociale"), company, timeout=90)
     _type_into(driver, ("Nom commerciale prestataire", "Nom commercial prestataire", "Nom du prestataire"), provider)
     _type_into(driver, ("Nombre de jours travaillés", "Nombre de jours travailles"), days)
     _type_into(driver, ("Descriptif de la demande",), description)
@@ -1333,13 +1333,19 @@ def _set_project_code(driver: webdriver.Chrome) -> None:
         _type_into(driver, ("Code projet",), PROJECT_CODE)
 
 
-def _type_into(driver: webdriver.Chrome, labels: tuple[str, ...], value: str) -> None:
-    for label in labels:
-        field = _find_field(driver, label)
-        if field is not None:
-            _write(driver, field, value)
-            return
-    raise RuntimeError(f"Could not find {labels[0]} on the Ersal form")
+def _type_into(driver: webdriver.Chrome, labels: tuple[str, ...], value: str, timeout: float = 20) -> None:
+    # The opened request can take a while to show its form, so keep looking instead of checking once.
+    deadline = time.time() + timeout
+    while True:
+        for label in labels:
+            field = _find_field(driver, label)
+            if field is not None:
+                _write(driver, field, value)
+                return
+        if time.time() >= deadline:
+            break
+        time.sleep(0.5)
+    raise RuntimeError(f"Could not find {labels[0]} on the Ersal form. Chrome showed {_page_clue(driver)}")
 
 
 def _fill_if_present(driver: webdriver.Chrome, label: str, value: str) -> None:
