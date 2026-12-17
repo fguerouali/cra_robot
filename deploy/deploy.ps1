@@ -36,30 +36,44 @@ Get-CimInstance Win32_Process -Filter "Name = 'python.exe' OR Name = 'chrome.exe
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Start-Sleep -Seconds 2
 
-Write-Host "Copying $Source to $app"
-robocopy $Source $app /MIR /NFL /NDL /NJH /NP `
-    /XD .git .github .agents .venv __pycache__ chrome-profile downloads logs docker extension `
-    /XF .env runs.jsonl runs.jsonl.bak session.json | Out-Null
-if ($LASTEXITCODE -ge 8) { throw "robocopy failed with code $LASTEXITCODE" }
-$global:LASTEXITCODE = 0
+# Whatever fails below, the app is started again: a failed copy or pip install must not leave it down.
+$deployError = $null
+try {
+    Write-Host "Copying $Source to $app"
+    robocopy $Source $app /MIR /NFL /NDL /NJH /NP `
+        /XD .git .github .agents .venv __pycache__ chrome-profile downloads logs docker extension `
+        /XF .env runs.jsonl runs.jsonl.bak session.json | Out-Null
+    if ($LASTEXITCODE -ge 8) { throw "robocopy failed with code $LASTEXITCODE" }
+    $global:LASTEXITCODE = 0
 
-if (-not (Test-Path "$Root\venv\Scripts\python.exe")) {
-    Write-Host "Creating the virtualenv"
-    & "C:\Program Files\Python312\python.exe" -m venv "$Root\venv"
-    if ($LASTEXITCODE -ne 0) { throw "venv creation failed" }
+    if (-not (Test-Path "$Root\venv\Scripts\python.exe")) {
+        Write-Host "Creating the virtualenv"
+        & "C:\Program Files\Python312\python.exe" -m venv "$Root\venv"
+        if ($LASTEXITCODE -ne 0) { throw "venv creation failed" }
+    }
+    & "$Root\venv\Scripts\python.exe" -m pip install --disable-pip-version-check -q -r "$app\requirements.txt"
+    if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
+
+    # Seed the resource list once; after that the UI owns $Root\data\config.json.
+    New-Item -ItemType Directory -Force "$Root\data" | Out-Null
+    if (-not (Test-Path "$Root\data\config.json")) { Copy-Item "$app\config.json" "$Root\data\config.json" }
+} catch {
+    $deployError = $_
+    Write-Host "Deploy step failed: $deployError"
 }
-& "$Root\venv\Scripts\python.exe" -m pip install --disable-pip-version-check -q -r "$app\requirements.txt"
-if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
 
-# Seed the resource list once; after that the UI owns $Root\data\config.json.
-New-Item -ItemType Directory -Force "$Root\data" | Out-Null
-if (-not (Test-Path "$Root\data\config.json")) { Copy-Item "$app\config.json" "$Root\data\config.json" }
+# The task ignores a start while it still counts as running, so let the stop land first.
+for ($i = 0; $i -lt 15 -and (Get-ScheduledTask -TaskName $TaskName).State -eq "Running"; $i++) { Start-Sleep -Seconds 1 }
 
 Write-Host "Starting the app"
 Start-ScheduledTask -TaskName $TaskName
-for ($i = 0; $i -lt 30; $i++) {
+for ($i = 0; $i -lt 60; $i++) {
     Start-Sleep -Seconds 2
-    if (Get-AppState) { Write-Host "App is up on port $Port"; exit 0 }
+    if (Get-AppState) {
+        Write-Host "App is up on port $Port"
+        if ($deployError) { throw "The app restarted, but the deploy failed: $deployError" }
+        exit 0
+    }
 }
 
 $owner = (Get-ScheduledTask -TaskName $TaskName).Principal.UserId
